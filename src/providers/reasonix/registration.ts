@@ -24,9 +24,9 @@ export const reasonixProviderRegistration: ProviderRegistration = {
 		runtime.setPlugin(plugin);
 		return runtime;
 	},
-	createTitleGenerationService: () => new AcpTitleGenerationService(),
-	createInstructionRefineService: () => new AcpInstructionRefineService(),
-	createInlineEditService: () => new AcpInlineEditService(),
+	createTitleGenerationService: (plugin) => new AcpTitleGenerationService(plugin),
+	createInstructionRefineService: (plugin) => new AcpInstructionRefineService(plugin),
+	createInlineEditService: (plugin) => new AcpInlineEditService(plugin),
 	historyService: new ReasonixConversationHistoryService(),
 	taskResultInterpreter: new ReasonixTaskResultInterpreter(),
 };
