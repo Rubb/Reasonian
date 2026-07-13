@@ -24,7 +24,7 @@ export class BangBashService {
     return new Promise((resolve) => {
       exec(command, {
         cwd: this.cwd,
-        env: { ...process.env, PATH: this.enhancedPath },
+        env: { ...process.env, PATH: this.enhancedPath, ELECTRON_RUN_AS_NODE: '1' },
         timeout: TIMEOUT_MS,
         maxBuffer: MAX_BUFFER,
         shell: process.platform === 'win32' ? 'cmd.exe' : '/bin/bash',

@@ -93,3 +93,6 @@ dev
 
 # Reasonix runtime data (generated at runtime, not committed)
 .reasonix/
+
+#Internal stuff not to be committed
+internal-docs
