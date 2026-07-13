@@ -6,11 +6,22 @@ module.exports = {
 	transform: {
 		"^.+\\.ts$": ["ts-jest", { tsconfig: "<rootDir>/tsconfig.jest.json" }],
 	},
+	moduleNameMapper: {
+		"^obsidian$": "<rootDir>/tests/mocks/obsidian.ts",
+	},
+	setupFiles: ["<rootDir>/tests/setup.ts"],
 	collectCoverageFrom: [
-		"src/providers/reasonix/history/**/*.ts",
-		"src/providers/reasonix/runtime/acpClient.ts",
-		"src/providers/reasonix/runtime/acpTypes.ts",
-		"src/providers/reasonix/runtime/ReasonixChatRuntime.ts",
-		"src/providers/reasonix/auxiliary/acpStubs.ts",
+		"src/providers/reasonix/**/*.ts",
+		"src/utils/**/*.ts",
+		"src/core/runtime/**/*.ts",
+		"!src/**/*.d.ts",
 	],
+	coverageThreshold: {
+		global: {
+			lines: 20,
+			functions: 20,
+			branches: 15,
+			statements: 20,
+		},
+	},
 };

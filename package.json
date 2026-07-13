@@ -12,7 +12,10 @@
     "prepare:clean-vault": "node scripts/prepare-clean-vault.mjs",
     "register:clean-vault": "node scripts/register-clean-vault.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "jest --runInBand"
+    "test": "jest --runInBand",
+    "test:coverage": "jest --runInBand --coverage",
+    "test:watch": "jest --watch --runInBand",
+    "postinstall": "node node_modules/esbuild/install.js 2>NUL || ver >NUL"
   },
   "keywords": [
     "reasonix",
@@ -29,13 +32,13 @@
     "@types/node": "^25.5.2",
     "builtin-modules": "^5.0.0",
     "esbuild": "^0.28.0",
+    "jest-environment-jsdom": "^30.4.1",
     "obsidian": "latest",
     "ts-jest": "^29.4.11",
     "typescript": "^6.0.2"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "~1.29.0",
-    "reasonix": "file:../DeepSeek-Reasonix",
     "smol-toml": "^1.6.1",
     "tslib": "^2.8.1"
   }
