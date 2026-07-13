@@ -12,6 +12,11 @@ import { McpSettingsManager } from "../../../features/settings/ui/McpSettingsMan
 import { getVaultPath } from "../../../utils/path";
 import type { ReasonixCommandCatalog } from "../app/ReasonixCommandCatalog";
 import { testAcpConnectivity } from "../auxiliary/acpStubs";
+import {
+	generateReasonixTomlContent,
+	getReasonixTomlFilePath,
+	getReasonixTomlPath,
+} from "../auxiliary/tomlGenerator";
 import { ReasonixCommandSettingsManager } from "./ReasonixCommandSettingsManager";
 import { reasonixChatUIConfig } from "./ReasonixChatUIConfig";
 import { trReasonix } from "./reasonixI18n";
@@ -108,21 +113,6 @@ export class ReasonixSettingsTabRenderer
 			});
 
 		new Setting(runtimeSection)
-			.setName("Base URL")
-			.setDesc(
-				"Custom DeepSeek-compatible API endpoint. Leave empty to use the default DeepSeek API.",
-			)
-			.addText((text) =>
-				text
-					.setPlaceholder("https://api.deepseek.com")
-					.setValue(settings.baseUrl)
-					.onChange(async (value) => {
-						await saveSettings({ baseUrl: value.trim() });
-						await reloadReasonixSettings();
-					}),
-			);
-
-		new Setting(runtimeSection)
 			.setName("Model")
 			.setDesc("Default model used for new Reasonix turns.")
 			.addDropdown((dropdown) => {
@@ -155,80 +145,74 @@ export class ReasonixSettingsTabRenderer
 			});
 
 		new Setting(runtimeSection)
-			.setName("Max Output Tokens")
+			.setName("Binary path")
 			.setDesc(
-				"0 means auto. Caps the maximum output tokens for each Reasonix turn.",
+				"Path to the Reasonix binary. Leave empty for auto-resolution (searches npm global, dev repo, PATH).",
 			)
 			.addText((text) =>
 				text
-					.setPlaceholder("0")
-					.setValue(
-						settings.maxOutputTokens > 0
-							? String(settings.maxOutputTokens)
-							: "",
-					)
+					.setPlaceholder("auto-resolve")
+					.setValue(settings.binaryPath)
 					.onChange(async (value) => {
-						const trimmed = value.trim();
-						const parsed = trimmed ? Number.parseInt(trimmed, 10) : 0;
-						if (!trimmed || (Number.isFinite(parsed) && parsed >= 0)) {
-							await saveSettings({ maxOutputTokens: !trimmed ? 0 : parsed });
-							await reloadReasonixSettings();
-						}
+						await saveSettings({ binaryPath: value.trim() });
 					}),
 			);
 
 		new Setting(runtimeSection)
-			.setName("Budget Cap (USD)")
-			.setDesc("Optional soft budget cap. Leave empty to disable.")
-			.addText((text) =>
-				text
-					.setPlaceholder("off")
-					.setValue(
-						settings.budgetUsd && settings.budgetUsd > 0
-							? String(settings.budgetUsd)
-							: "",
-					)
-					.onChange(async (value) => {
-						const trimmed = value.trim();
-						const parsed = trimmed ? Number(trimmed) : NaN;
-						if (!trimmed) {
-							await saveSettings({ budgetUsd: null });
-							await reloadReasonixSettings();
-							return;
-						}
-						if (Number.isFinite(parsed) && parsed > 0) {
-							await saveSettings({ budgetUsd: parsed });
-							await reloadReasonixSettings();
-						}
-					}),
-			);
-
-		new Setting(runtimeSection)
-			.setName("Max Iterations Per Turn")
-			.setDesc("Upper bound for tool-use iterations inside one Reasonix turn.")
-			.addText((text) =>
-				text
-					.setPlaceholder("50")
-					.setValue(String(settings.maxIterPerTurn))
-					.onChange(async (value) => {
-						const parsed = Number.parseInt(value.trim(), 10);
-						if (Number.isFinite(parsed) && parsed > 0) {
-							await saveSettings({ maxIterPerTurn: parsed });
-							await reloadReasonixSettings();
-						}
-					}),
-			);
-
-		new Setting(runtimeSection)
-			.setName("Runtime Paths")
+			.setName("Runtime info")
 			.setDesc(
 				[
-					`Project memory root: ${projectMemoryRoot}`,
-					`Reasonix home: ${reasonixHome}`,
 					`MCP config: ${mcpConfigPath}`,
 					`Grammar assets: ${grammarPath}`,
+					`Project memory root: ${projectMemoryRoot} (set in reasonix.toml)`,
+					`Reasonix home: ${reasonixHome} (set in reasonix.toml)`,
 				].join("\n"),
 			);
+
+		new Setting(runtimeSection)
+			.setName("Generate reasonix.toml")
+			.setDesc(
+				`Generate a vault-safe reasonix.toml in .reasonix/. This file controls binary-level settings that the plugin cannot set via ACP, such as system_prompt, permissions mode, sandbox workspace root, and tool timeouts. Already-existing files will not be overwritten.`,
+			)
+			.addButton((button) => {
+				button.setButtonText("Generate").onClick(async () => {
+					const vaultPath = getVaultPath(context.plugin.app);
+					if (!vaultPath) {
+						new Notice("Cannot determine vault path.");
+						return;
+					}
+
+					const filePath = getReasonixTomlFilePath(vaultPath);
+					const adapter = context.plugin.app.vault.adapter;
+					if (!adapter) {
+						new Notice("Vault adapter not available.");
+						return;
+					}
+
+					const exists = await adapter.exists(filePath).catch(() => false);
+					if (exists) {
+						new Notice(
+							`reasonix.toml already exists at ${filePath}. Delete it first to regenerate.`,
+							6000,
+						);
+						return;
+					}
+
+					const dirPath = getReasonixTomlPath(vaultPath);
+					const dirExists = await adapter.exists(dirPath).catch(() => false);
+					if (!dirExists) {
+						await adapter.mkdir(dirPath).catch(() => {
+							new Notice(`Failed to create directory ${dirPath}`);
+						});
+					}
+
+					const content = generateReasonixTomlContent(vaultPath);
+					await adapter.write(filePath, content).catch(() => {
+						new Notice(`Failed to write ${filePath}`);
+					});
+					new Notice(`Generated reasonix.toml at ${filePath}`, 6000);
+				});
+			});
 
 		const runConnectivityCheck = async (
 			mode: "api" | "model",
@@ -288,66 +272,6 @@ export class ReasonixSettingsTabRenderer
 						await runConnectivityCheck("model", button.buttonEl);
 					});
 			});
-
-		const memorySection = container.createDiv({
-			cls: "claudian-provider-settings-section claudian-provider-settings-section--memory",
-		});
-		new Setting(memorySection)
-			.setName(trReasonix("memorySectionName"))
-			.setDesc(trReasonix("memorySectionDesc"));
-
-		new Setting(memorySection)
-			.setName(trReasonix("enableMemoryName"))
-			.setDesc(trReasonix("enableMemoryDesc"))
-			.addToggle((toggle) =>
-				toggle.setValue(settings.memoryEnabled).onChange(async (value) => {
-					await saveSettings({ memoryEnabled: value });
-					await reloadReasonixSettings();
-				}),
-			);
-
-		new Setting(memorySection)
-			.setName(trReasonix("projectMemoryRootName"))
-			.setDesc(trReasonix("projectMemoryRootDesc"))
-			.addText((text) =>
-				text
-					.setPlaceholder(trReasonix("projectMemoryRootPlaceholder"))
-					.setValue(settings.projectMemoryRoot)
-					.onChange(async (value) => {
-						await saveSettings({ projectMemoryRoot: value.trim() });
-						await reloadReasonixSettings();
-					}),
-			);
-
-		new Setting(memorySection)
-			.setName(trReasonix("reasonixHomeName"))
-			.setDesc(trReasonix("reasonixHomeDesc"))
-			.addText((text) =>
-				text
-					.setPlaceholder(trReasonix("reasonixHomePlaceholder"))
-					.setValue(settings.memoryHomeDir)
-					.onChange(async (value) => {
-						await saveSettings({ memoryHomeDir: value.trim() });
-						await reloadReasonixSettings();
-					}),
-			);
-
-		const webSection = container.createDiv({
-			cls: "claudian-provider-settings-section claudian-provider-settings-section--web",
-		});
-		new Setting(webSection)
-			.setName(trReasonix("webSectionName"))
-			.setDesc(trReasonix("webSectionDesc"));
-
-		new Setting(webSection)
-			.setName(trReasonix("enableWebToolsName"))
-			.setDesc(trReasonix("enableWebToolsDesc"))
-			.addToggle((toggle) =>
-				toggle.setValue(settings.webToolsEnabled).onChange(async (value) => {
-					await saveSettings({ webToolsEnabled: value });
-					await reloadReasonixSettings();
-				}),
-			);
 
 		const commandSection = container.createDiv({
 			cls: "claudian-provider-settings-section claudian-provider-settings-section--commands",

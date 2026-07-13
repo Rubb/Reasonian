@@ -1,8 +1,6 @@
 /* Settings tab navigation */
 
 .claudian-settings {
-  max-width: 860px;
-  margin: 0 auto;
   padding-bottom: 24px;
 }
 
@@ -341,10 +339,6 @@
 }
 
 @media (max-width: 720px) {
-  .claudian-settings {
-    max-width: none;
-  }
-
   .claudian-hotkey-grid {
     grid-template-columns: 1fr;
   }
