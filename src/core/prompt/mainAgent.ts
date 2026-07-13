@@ -1,22 +1,22 @@
 export interface SystemPromptSettings {
-  mediaFolder?: string;
-  customPrompt?: string;
-  vaultPath?: string;
-  userName?: string;
-  /** Enable Reasonix memory injection (REASONIX.md + user memory). */
-  memoryEnabled?: boolean;
-  /** Project root used for Reasonix project and project-scoped user memory. */
-  memoryProjectRoot?: string;
-  /** Override ~/.reasonix home dir for memory storage. */
-  memoryHomeDir?: string;
+	mediaFolder?: string;
+	customPrompt?: string;
+	vaultPath?: string;
+	userName?: string;
+	/** Enable Reasonix memory injection (REASONIX.md + user memory). */
+	memoryEnabled?: boolean;
+	/** Project root used for Reasonix project and project-scoped user memory. */
+	memoryProjectRoot?: string;
+	/** Override ~/.reasonix home dir for memory storage. */
+	memoryHomeDir?: string;
 }
 
 export interface SystemPromptBuildOptions {
-  appendices?: string[];
+	appendices?: string[];
 }
 
 function getPathRules(vaultPath?: string): string {
-  return `## Path Conventions
+	return `## Path Conventions
 
 | Location | Access | Path Format | Example |
 |----------|--------|-------------|---------|
@@ -25,24 +25,21 @@ function getPathRules(vaultPath?: string): string {
 
 **Vault files** (default working directory):
 - ✓ Correct: \`notes/my-note.md\`, \`my-note.md\`, \`folder/subfolder/file.md\`, \`.\`
-- ✗ WRONG: \`/notes/my-note.md\`, \`${vaultPath || '/absolute/path'}/file.md\`
+- ✗ WRONG: \`/notes/my-note.md\`, \`${vaultPath || "/absolute/path"}/file.md\`
 - A leading slash or absolute path will FAIL for vault operations.
 
 **External context paths**: When external directories are selected, use absolute paths to access files there. These directories are explicitly granted for the current session.`;
 }
 
-function getBaseSystemPrompt(
-  vaultPath?: string,
-  userName?: string,
-): string {
-  const vaultInfo = vaultPath ? `\n\nVault absolute path: ${vaultPath}` : '';
-  const trimmedUserName = userName?.trim();
-  const userContext = trimmedUserName
-    ? `## User Context\n\nYou are collaborating with **${trimmedUserName}**.\n\n`
-    : '';
-  const pathRules = getPathRules(vaultPath);
+function getBaseSystemPrompt(vaultPath?: string, userName?: string): string {
+	const vaultInfo = vaultPath ? `\n\nVault absolute path: ${vaultPath}` : "";
+	const trimmedUserName = userName?.trim();
+	const userContext = trimmedUserName
+		? `## User Context\n\nYou are collaborating with **${trimmedUserName}**.\n\n`
+		: "";
+	const pathRules = getPathRules(vaultPath);
 
-  return `${userContext}## Time Context
+	return `${userContext}## Time Context
 
 - **Current Date**: Use \`bash: date\` to get the current date and time. Never guess or assume.
 - **Knowledge Status**: You possess extensive internal knowledge up to your training cutoff. You do not know the exact date of your cutoff, but you must assume that your internal weights are static and "past," while the Current Date is "present."
@@ -132,11 +129,11 @@ selected webpage content
 }
 
 function getImageInstructions(mediaFolder: string): string {
-  const folder = mediaFolder.trim();
-  const mediaPath = folder ? `./${folder}` : '.';
-  const examplePath = folder ? `${folder}/` : '';
+	const folder = mediaFolder.trim();
+	const mediaPath = folder ? `./${folder}` : ".";
+	const examplePath = folder ? `${folder}/` : "";
 
-  return `
+	return `
 
 ## Embedded Images in Notes
 
@@ -162,76 +159,79 @@ Then replace the markdown link \`![alt](url)\` with \`![[${examplePath}$img_name
 }
 
 function getAppendixSections(appendices?: string[]): string {
-  if (!appendices || appendices.length === 0) {
-    return '';
-  }
+	if (!appendices || appendices.length === 0) {
+		return "";
+	}
 
-  const sections = appendices
-    .map((appendix) => appendix.trim())
-    .filter(Boolean);
+	const sections = appendices
+		.map((appendix) => appendix.trim())
+		.filter(Boolean);
 
-  if (sections.length === 0) {
-    return '';
-  }
+	if (sections.length === 0) {
+		return "";
+	}
 
-  return `\n\n${sections.join('\n\n')}`;
+	return `\n\n${sections.join("\n\n")}`;
 }
 
 export function buildSystemPrompt(
-  settings: SystemPromptSettings = {},
-  options: SystemPromptBuildOptions = {},
+	settings: SystemPromptSettings = {},
+	options: SystemPromptBuildOptions = {},
 ): string {
-  let prompt = getBaseSystemPrompt(settings.vaultPath, settings.userName);
+	let prompt = getBaseSystemPrompt(settings.vaultPath, settings.userName);
 
-  // Inject Reasonix project memory (REASONIX.md) and user memory
-  if (settings.memoryEnabled && settings.vaultPath) {
-    try {
-      // Dynamic import to avoid bundling reasonix memory in non-memory builds
-      const { applyProjectMemory, applyMemoryStack, memoryEnabled } = require('reasonix') as typeof import('reasonix');
-      if (memoryEnabled()) {
-        const memoryProjectRoot = settings.memoryProjectRoot || settings.vaultPath;
-        prompt = applyProjectMemory(prompt, memoryProjectRoot);
-        prompt = applyMemoryStack(prompt, memoryProjectRoot, {
-          homeDir: settings.memoryHomeDir,
-        });
-      }
-    } catch {
-      // Reasonix memory not available — skip injection
-    }
-  }
+	// Inject Reasonix project memory (REASONIX.md) and user memory
+	if (settings.memoryEnabled && settings.vaultPath) {
+		try {
+			// Dynamic import to avoid bundling reasonix memory in non-memory builds
+			// @ts-expect-error — reasonix V1 SDK not bundled in ACP mode; try-catch handles absence at runtime
+			const { applyProjectMemory, applyMemoryStack, memoryEnabled } =
+				require("reasonix") as typeof import("reasonix");
+			if (memoryEnabled()) {
+				const memoryProjectRoot =
+					settings.memoryProjectRoot || settings.vaultPath;
+				prompt = applyProjectMemory(prompt, memoryProjectRoot);
+				prompt = applyMemoryStack(prompt, memoryProjectRoot, {
+					homeDir: settings.memoryHomeDir,
+				});
+			}
+		} catch {
+			// Reasonix memory not available — skip injection
+		}
+	}
 
-  prompt += getImageInstructions(settings.mediaFolder || '');
-  prompt += getAppendixSections(options.appendices);
+	prompt += getImageInstructions(settings.mediaFolder || "");
+	prompt += getAppendixSections(options.appendices);
 
-  if (settings.customPrompt?.trim()) {
-    prompt += `\n\n## Custom Instructions\n\n${settings.customPrompt.trim()}`;
-  }
+	if (settings.customPrompt?.trim()) {
+		prompt += `\n\n## Custom Instructions\n\n${settings.customPrompt.trim()}`;
+	}
 
-  return prompt;
+	return prompt;
 }
 
 export function computeSystemPromptKey(
-  settings: SystemPromptSettings,
-  options: SystemPromptBuildOptions = {},
+	settings: SystemPromptSettings,
+	options: SystemPromptBuildOptions = {},
 ): string {
-  const appendixKey = (options.appendices || [])
-    .map((appendix) => appendix.trim())
-    .filter(Boolean)
-    .join('||');
+	const appendixKey = (options.appendices || [])
+		.map((appendix) => appendix.trim())
+		.filter(Boolean)
+		.join("||");
 
-  const parts = [
-    settings.mediaFolder || '',
-    settings.customPrompt || '',
-    settings.vaultPath || '',
-    settings.memoryEnabled === false ? 'memory-off' : 'memory-on',
-    settings.memoryProjectRoot || '',
-    settings.memoryHomeDir || '',
-    (settings.userName || '').trim(),
-  ];
+	const parts = [
+		settings.mediaFolder || "",
+		settings.customPrompt || "",
+		settings.vaultPath || "",
+		settings.memoryEnabled === false ? "memory-off" : "memory-on",
+		settings.memoryProjectRoot || "",
+		settings.memoryHomeDir || "",
+		(settings.userName || "").trim(),
+	];
 
-  if (appendixKey) {
-    parts.push(appendixKey);
-  }
+	if (appendixKey) {
+		parts.push(appendixKey);
+	}
 
-  return parts.join('::');
+	return parts.join("::");
 }

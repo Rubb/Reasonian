@@ -222,7 +222,7 @@ export async function testMcpServer(server: ManagedMcpServer): Promise<McpTestRe
       transport = new StdioClientTransport({
         command: cmd,
         args,
-        env: { ...process.env, ...config.env, PATH: getEnhancedPath(config.env?.PATH) } as Record<string, string>,
+        env: { ...process.env, ...config.env, PATH: getEnhancedPath(config.env?.PATH), ELECTRON_RUN_AS_NODE: '1' } as Record<string, string>,
         stderr: 'ignore',
       });
     } else {
