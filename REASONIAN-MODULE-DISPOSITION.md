@@ -1,5 +1,10 @@
 # Reasonian Module Disposition
 
+> **Status (2026-07-09):** ACP migration from V1 TypeScript SDK to V2 Go binary
+> is complete. The plugin communicates with Reasonix via ACP over stdio JSON-RPC.
+> 10 of 11 integration fixes are code-complete. Test infrastructure: 23 files,
+> 205 tests, 63% coverage. Phase 4 documentation in progress.
+
 This document maps the current `claudian/` codebase onto the integration-first roadmap in `REASONIAN-ROADMAP.md`.
 
 The purpose is to decide, module by module, what should be:
@@ -103,7 +108,8 @@ This is the primary integration layer between Obsidian and Reasonix.
 
 ### Refactor Direction
 
-- keep API key, base URL, model, reasoning, memory, MCP, and environment support
+- keep API key, model, reasoning effort (wired via ACP `session/set_config_option`)
+- settings controlled by binary via `reasonix.toml`: base URL, max tokens, budget, memory, web tools
 - keep test API key and test model affordances
 - remove or hide any settings that imply Claude/Codex parity or non-existent multi-provider value
 - present settings as one coherent Reasonix experience

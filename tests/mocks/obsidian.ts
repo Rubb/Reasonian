@@ -205,13 +205,27 @@ export class Workspace {
 // ---------------------------------------------------------------------------
 
 export class SecretStorage {
-	async get(_key: string): Promise<string | undefined> {
-		return undefined;
+	private secrets = new Map<string, string>();
+
+	getSecret(id: string): string | null {
+		return this.secrets.get(id) ?? null;
 	}
 
-	async set(_key: string, _value: string): Promise<void> {}
+	setSecret(id: string, secret: string): void {
+		this.secrets.set(id, secret);
+	}
 
-	async delete(_key: string): Promise<void> {}
+	listSecrets(): string[] {
+		return [...this.secrets.keys()];
+	}
+}
+
+export class FileSystemAdapter {
+	constructor(private basePath: string = "") {}
+
+	getBasePath(): string {
+		return this.basePath;
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -546,6 +560,11 @@ export class Setting {
 		return this;
 	}
 
+	addComponent<T>(component: (containerEl: HTMLElement) => T): this {
+		component(this.controlEl);
+		return this;
+	}
+
 	addExtraButton(cb?: (button: any) => void): this {
 		const buttonEl = createElement("button", {
 			cls: "clickable-icon",
@@ -601,6 +620,25 @@ export class Setting {
 
 	clear(): this {
 		this.settingEl.empty?.();
+		return this;
+	}
+}
+
+export class SecretComponent {
+	private inputEl: HTMLInputElement;
+
+	constructor(_app: App, containerEl: HTMLElement) {
+		this.inputEl = createElement("input", { type: "password" }) as HTMLInputElement;
+		containerEl.appendChild(this.inputEl);
+	}
+
+	setValue(value: string): this {
+		this.inputEl.value = value;
+		return this;
+	}
+
+	onChange(cb: (value: string) => unknown): this {
+		this.inputEl.addEventListener("change", () => cb(this.inputEl.value));
 		return this;
 	}
 }

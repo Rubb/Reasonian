@@ -40,9 +40,78 @@
 3. Optional settings:
    - **Model**: `deepseek-v4-flash` (fast) / `deepseek-v4-pro` (deep thinking)
    - **Reasoning Effort**: low / medium / high
-   - **Custom System Prompt**: additional instructions appended to every turn
-   - **Long-Term Memory**: auto-inject `REASONIX.md` and `~/.reasonix/memory/`
-   - **Default Mode**: Review (ask per action) / YOLO (auto-approve) / Plan (plan-then-execute)
+   - **Custom System Prompt**: additional instructions appended to every turn (set in Obsidian Settings → Reasonian → Content section)
+   - **reasonix.toml**: Advanced settings — agent identity (`system_prompt`), permissions mode (Review / YOLO / Plan), sandbox, long-term memory, and tool configuration — are configured via `reasonix.toml`. See [reasonix.toml Configuration](#reasonixtoml-configuration) below.
+
+---
+
+## reasonix.toml Configuration
+
+Reasonian hosts the Reasonix binary and does **not** reimplement its runtime configuration in the plugin UI. Some settings are passed over ACP (Agent Client Protocol) to control the binary at session start; the rest must be configured directly in `reasonix.toml` (placed in your vault root, or in `~/.reasonix/config.toml`).
+
+### ACP-Wired Settings (managed in the Obsidian plugin UI)
+
+| Setting | How It Reaches the Binary |
+|---|---|
+| `apiKey` | Passed as `DEEPSEEK_API_KEY` environment variable when spawning the binary |
+| `model` | Passed via `--model` CLI flag on binary launch |
+| `reasoningEffort` | Sent via `session/set_config_option` ACP message after session creation |
+| `binaryPath` | Path to the Reasonix binary (auto-resolved if empty); controls which binary is launched |
+| MCP servers | Converted to `AcpMcpServerSpec[]` and sent in `session/new` ACP message |
+
+### reasonix.toml-Controlled Settings (configured in a TOML file)
+
+| Section | Key | Description |
+|---|---|---|
+| `[agent]` | `system_prompt` | **The agent's core identity.** Use this to override DeepSeek's built-in persona, add instructions, or change behavior. This is the primary way to customize how Reasonix behaves — distinct from the plugin-level "Custom system prompt" in Obsidian settings, which is _appended_ to every turn. |
+| `[agent]` | `planner_model` | Model used for planning phase (if `auto_plan` is enabled) |
+| `[agent]` | `auto_plan` | Whether to plan before executing (`true` / `false`) |
+| `[agent]` | `max_steps` | Maximum tool-call steps per turn |
+| `[agent]` | `max_output_tokens` | Maximum tokens per model response |
+| `[permissions]` | `allow` | List of approved tools (e.g., `["explore"]`). See [Example `reasonix.toml`](#example-reasonixtoml). |
+| `[sandbox]` | `enabled`, `work_dir`, `allowed_commands` | Sandbox and execution restrictions |
+| `[tools]` | Various | Tool-specific configuration (web search, file I/O limits) |
+| `[environment]` | `variables` | Environment variables injected into the Reasonix process |
+| `[provider]` | `base_url` | API base URL override (e.g., for self-hosted endpoints) |
+| `[memory]` | `enabled`, `project_root`, `home_dir` | Long-term memory settings |
+
+> **Note:** Settings such as `baseUrl`, `maxOutputTokens`, `memoryEnabled`, `projectMemoryRoot`, `memoryHomeDir`, and `webToolsEnabled` still _exist_ in the plugin settings object (for internal state), but they are **not wired to ACP** — their values take effect only when the binary reads them from `reasonix.toml`. The Reasonix settings tab displays `projectMemoryRoot` and `memoryHomeDir` as read-only Runtime info; the other fields are not shown in the UI.
+
+### Resolution Order
+
+When Reasonian launches the Reasonix binary, configuration is resolved in this priority (highest first):
+
+1. **CLI flags / ACP messages** — set by the plugin (model, API key, reasoning effort, MCP servers)
+2. **Local `reasonix.toml`** — placed in the vault root directory
+3. **`~/.reasonix/config.toml`** — user home directory global config
+4. **Built-in defaults** — compiled into the Reasonix binary
+
+### Changing Agent Identity / System Prompt
+
+The `[agent].system_prompt` field in `reasonix.toml` controls the agent's core identity — who Reasonix says it is and how it behaves. This is distinct from the plugin-level "Custom system prompt" in Obsidian Settings → Reasonian, which is _appended_ to every turn as additional instructions.
+
+Use `reasonix.toml` for identity-level changes (persona, rules, constraints) and the plugin's custom system prompt for session-specific or vault-specific instructions.
+
+#### Example `reasonix.toml`
+
+```toml
+[agent]
+system_prompt = """You are an expert Obsidian plugin developer.
+You write clean TypeScript, prefer simple solutions, and always ask before destructive operations."""
+planner_model = "deepseek-v4-pro"
+auto_plan = true
+max_steps = 30
+
+[permissions]
+allow = ["explore", "read", "edit", "command"]
+
+[sandbox]
+enabled = true
+work_dir = "."
+
+[environment]
+variables = { NODE_ENV = "development" }
+```
 
 ---
 
@@ -60,6 +129,26 @@
 | **i18n** | Internationalization | 10 languages |
 | **utils** | Cross-cutting utilities | Editor, path, markdown, diff, context, images |
 | **style** | Modular CSS | Components, toolbar, features, settings, modals |
+
+---
+
+## Limitations
+
+### External Context Paths
+
+Reasonian supports **external context paths** — directories outside your vault that you can add via the folder icon in the chat toolbar. When you add an external directory, the plugin:
+
+- Includes file paths from those directories in the prompt, so the agent can read them using its filesystem tools
+- Persists the external paths with your conversation so they survive restarts
+- Makes files from external directories available in the `@`-mention dropdown
+
+**What the binary does not do:** The Reasonix agent binary runs with its working directory set to your vault root. It is **not** aware of external directories at the filesystem level. This means:
+
+- The binary's file autocomplete and directory listing tools only see vault contents
+- The agent can only read or edit files in external directories if the file paths were already included in the prompt context by the plugin
+- The agent cannot discover new files in external directories on its own
+
+In practice, this works well for most workflows: mention the external files you want the agent to work with, and the plugin ensures the binary sees them. The agent just cannot freely explore external directories the way it can explore your vault.
 
 ---
 

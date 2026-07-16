@@ -82,6 +82,7 @@ data.json
 
 # Test artifacts
 test-results/
+dist-tests/
 
 # Development files
 sandbox/
@@ -95,4 +96,4 @@ dev
 .reasonix/
 
 #Internal stuff not to be committed
-internal-docs
+#internal-docs

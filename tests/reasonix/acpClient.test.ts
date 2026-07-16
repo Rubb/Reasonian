@@ -139,12 +139,77 @@ process.on('exit', () => rl.close());
 	return MOCK_BINARY_PATH;
 }
 
+function ensureSlowPromptMockBinary(): string {
+	const slowBinaryPath = path.join(
+		__dirname,
+		"__fixtures__",
+		"acp-mock-binary-slow-prompt.mjs",
+	);
+	fs.mkdirSync(path.dirname(slowBinaryPath), { recursive: true });
+	if (!fs.existsSync(slowBinaryPath)) {
+		const mockScript = `#!/usr/bin/env node
+import { createInterface } from 'readline';
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+let sessionId = 'slow-session-' + Date.now();
+
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  const reply = (result) => {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result }) + '\\n');
+  };
+
+  switch (req.method) {
+    case 'initialize':
+      reply({
+        protocolVersion: 1,
+        agentCapabilities: {
+          loadSession: true,
+          sessionCapabilities: { close: {} },
+          promptCapabilities: { image: false, audio: false, embeddedContext: true },
+          mcpCapabilities: { http: true, sse: false },
+        },
+        agentInfo: { name: 'reasonix', version: '0.0.1', title: 'Reasonix Slow Test' },
+        authMethods: [],
+      });
+      break;
+    case 'session/new':
+      reply({ sessionId });
+      break;
+    case 'session/prompt':
+      setTimeout(() => {
+        reply({ stopReason: 'end_turn', transcriptPath: null });
+      }, 150);
+      break;
+    case 'session/close':
+      reply({});
+      break;
+    default:
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: req.id,
+        error: { code: -32601, message: 'Method not found: ' + req.method }
+      }) + '\\n');
+  }
+});
+
+process.on('exit', () => rl.close());
+`;
+
+		fs.writeFileSync(slowBinaryPath, mockScript, "utf-8");
+		fs.chmodSync(slowBinaryPath, 0o755);
+	}
+	return slowBinaryPath;
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
 describe("ACP Client", () => {
 	const mockBinary = ensureMockBinary();
+	const slowPromptBinary = ensureSlowPromptMockBinary();
 
 	describe("binary resolution", () => {
 		it("throws AcpBinaryNotFoundError when binary does not exist", async () => {
@@ -350,6 +415,31 @@ describe("ACP Client", () => {
 				unsub1();
 				const len1 = received1.length;
 				expect(len1).toBeGreaterThan(0);
+			} finally {
+				await client.shutdown();
+			}
+		});
+	});
+
+	describe("timeout behavior", () => {
+		it("allows session/prompt to outlive the generic request timeout", async () => {
+			const client = new AcpClient({
+				binaryPath: slowPromptBinary,
+				spawnTimeoutMs: 5000,
+				requestTimeoutMs: 100,
+				promptTimeoutMs: 400,
+			});
+
+			try {
+				await client.initialize();
+				await client.createSession("/test");
+
+				await expect(
+					client.sendPrompt({
+						sessionId: client.sessionId!,
+						prompt: [{ type: "text", text: "Hello" }],
+					}),
+				).resolves.toMatchObject({ stopReason: "end_turn" });
 			} finally {
 				await client.shutdown();
 			}

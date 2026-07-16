@@ -3,9 +3,19 @@ import type { App } from 'obsidian';
 import * as os from 'os';
 import * as path from 'path';
 
+import { getVaultRoot } from '../core/path/vaultPathResolver';
+
+/**
+ * Get the vault root path using `FileSystemAdapter.getBasePath()`.
+ *
+ * Replaces the previous structural `adapter.basePath` cast with an
+ * `instanceof FileSystemAdapter` check and the official API method.
+ *
+ * @returns The OS-level vault root path, or `null` if the adapter is not
+ *          a desktop `FileSystemAdapter`.
+ */
 export function getVaultPath(app: App): string | null {
-  const basePath = (app.vault.adapter as { basePath?: unknown } | undefined)?.basePath;
-  return typeof basePath === 'string' ? basePath : null;
+  return getVaultRoot(app);
 }
 
 function getEnvValue(key: string): string | undefined {

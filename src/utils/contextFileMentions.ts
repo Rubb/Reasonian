@@ -16,7 +16,7 @@ export interface ResolvedContextFilesOptions {
   vaultFiles: TFile[];
   normalizeVaultPath: (rawPath: string | undefined | null) => string | null;
   externalContextPaths?: string[];
-  getExternalContextFiles?: (contextRoot: string) => ExternalContextFile[];
+  getExternalContextFiles?: (contextRoot: string) => ExternalContextFile[] | Promise<ExternalContextFile[]>;
 }
 
 export function buildVaultMentionLookup(
@@ -63,7 +63,19 @@ export function resolveContextFilesFromMessage(
     const cached = externalLookupCache.get(contextRoot);
     if (cached) return cached;
 
-    const lookup = buildExternalContextLookup(getExternalContextFiles?.(contextRoot) ?? []);
+    // getExternalContextFiles may return a Promise (async scanner).
+    // If so, we can't await here — schedule the async fill and return empty.
+    const result = getExternalContextFiles?.(contextRoot) ?? [];
+    if (result instanceof Promise) {
+      void result.then((files) => {
+        externalLookupCache.set(contextRoot, buildExternalContextLookup(files));
+      });
+      const empty = new Map<string, string>();
+      externalLookupCache.set(contextRoot, empty);
+      return empty;
+    }
+
+    const lookup = buildExternalContextLookup(result);
     externalLookupCache.set(contextRoot, lookup);
     return lookup;
   };

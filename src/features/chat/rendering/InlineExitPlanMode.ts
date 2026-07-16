@@ -1,9 +1,46 @@
-import * as nodePath from 'path';
+/**
+ * InlineExitPlanMode — Renders exit-plan approval UI with async plan content loading.
+ *
+ * Removed direct synchronous Node `fs` access. Plan content is loaded asynchronously
+ * through an injected loader function backed by DataAdapter.
+ * Path validation uses the central classifyPath() resolver.
+ */
 
+import type { App } from 'obsidian';
+
+import {
+  classifyPath,
+  getVaultRoot,
+  VaultPathKind,
+} from '../../../core/path/vaultPathResolver';
 import type { ExitPlanModeDecision } from '../../../core/types/tools';
 import type { RenderContentFn } from './MessageRenderer';
 
 const HINTS_TEXT = 'Arrow keys to navigate \u00B7 Enter to select \u00B7 Esc to cancel';
+
+export type AsyncPlanLoader = (planFilePath: string) => Promise<string | null>;
+
+export function createReasonixPlanLoader(app: App): AsyncPlanLoader {
+  return async (planFilePath: string): Promise<string | null> => {
+    const classified = classifyPath(planFilePath, getVaultRoot(app));
+    const relativePath = classified.relativePath;
+    if (
+      classified.kind !== VaultPathKind.Hidden
+      || !relativePath
+      || !relativePath.startsWith('.reasonix/plans/')
+    ) {
+      throw new Error(`Invalid Reasonix plan path: ${planFilePath}`);
+    }
+
+    const adapter = app.vault.adapter;
+    if (!(await adapter.exists(relativePath))) {
+      return null;
+    }
+
+    const content = await adapter.read(relativePath);
+    return content.trim() || null;
+  };
+}
 
 export class InlineExitPlanMode {
   private containerEl: HTMLElement;
@@ -12,7 +49,7 @@ export class InlineExitPlanMode {
   private resolved = false;
   private signal?: AbortSignal;
   private renderContent?: RenderContentFn;
-  private planPathPrefix?: string;
+  private asyncPlanLoader?: AsyncPlanLoader;
   private planContent: string | null = null;
   private planReadError: string | null = null;
 
@@ -30,24 +67,26 @@ export class InlineExitPlanMode {
     resolve: (decision: ExitPlanModeDecision | null) => void,
     signal?: AbortSignal,
     renderContent?: RenderContentFn,
-    planPathPrefix?: string,
+    asyncPlanLoader?: AsyncPlanLoader,
   ) {
     this.containerEl = containerEl;
     this.input = input;
     this.resolveCallback = resolve;
     this.signal = signal;
     this.renderContent = renderContent;
-    this.planPathPrefix = planPathPrefix;
+    this.asyncPlanLoader = asyncPlanLoader;
     this.boundKeyDown = this.handleKeyDown.bind(this);
   }
 
-  render(): void {
+  async render(): Promise<void> {
     this.rootEl = this.containerEl.createDiv({ cls: 'claudian-plan-approval-inline' });
 
     const titleEl = this.rootEl.createDiv({ cls: 'claudian-plan-inline-title' });
     titleEl.setText('Plan complete');
 
-    this.planContent = this.readPlanContent();
+    // Load plan content asynchronously
+    this.planContent = await this.readPlanContent();
+
     if (this.planContent) {
       const contentEl = this.rootEl.createDiv({ cls: 'claudian-plan-content-preview' });
       if (this.renderContent) {
@@ -136,21 +175,17 @@ export class InlineExitPlanMode {
     this.handleResolve(null);
   }
 
-  private readPlanContent(): string | null {
+  private async readPlanContent(): Promise<string | null> {
     const planFilePath = this.input.planFilePath as string | undefined;
     if (!planFilePath) return null;
 
-    const resolved = nodePath.resolve(planFilePath).replace(/\\/g, '/');
-    if (!this.planPathPrefix || !resolved.includes(this.planPathPrefix)) {
-      this.planReadError = 'path outside allowed plan directory';
+    if (!this.asyncPlanLoader) {
+      this.planReadError = 'plan loader unavailable';
       return null;
     }
 
     try {
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const fs = require('fs');
-      const content = fs.readFileSync(planFilePath, 'utf-8') as string;
-      return content.trim() || null;
+      return await this.asyncPlanLoader(planFilePath);
     } catch (err) {
       this.planReadError = err instanceof Error ? err.message : 'unknown error';
       return null;

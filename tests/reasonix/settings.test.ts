@@ -37,9 +37,10 @@ describe("ReasonixProviderSettings", () => {
 			expect(result.budgetUsd).toBeNull();
 		});
 
-		it("reads all 15 fields from config", () => {
+		it("reads all 16 fields from config", () => {
 			const config = {
 				apiKey: "sk-123",
+				apiKeySecretId: "",
 				baseUrl: "https://custom.api.com",
 				model: "deepseek-v4-pro",
 				reasoningEffort: "max" as const,
@@ -167,6 +168,157 @@ describe("ReasonixProviderSettings", () => {
 
 		it("has memoryEnabled true by default", () => {
 			expect(DEFAULT_REASONIX_PROVIDER_SETTINGS.memoryEnabled).toBe(true);
+		});
+	});
+
+	describe("DS4: validated settings boundary", () => {
+		it("returns defaults when providerConfigs is null", () => {
+			const result = getReasonixProviderSettings({
+				providerConfigs: null,
+			} as any);
+			expect(result).toEqual(DEFAULT_REASONIX_PROVIDER_SETTINGS);
+		});
+
+		it("returns defaults when providerConfigs.reasonix is a string", () => {
+			const result = getReasonixProviderSettings({
+				providerConfigs: { reasonix: "invalid" },
+			} as any);
+			expect(result).toEqual(DEFAULT_REASONIX_PROVIDER_SETTINGS);
+		});
+
+		it("apiKey as number falls back to empty string", () => {
+			const result = getReasonixProviderSettings({
+				providerConfigs: { reasonix: { apiKey: 12345 } },
+			});
+			expect(result.apiKey).toBe("");
+		});
+
+		it("model as number falls back to default", () => {
+			const result = getReasonixProviderSettings({
+				providerConfigs: { reasonix: { model: true } },
+			});
+			expect(result.model).toBe("deepseek-v4-flash");
+		});
+
+		it("reasoningEffort invalid value falls back to default", () => {
+			const result = getReasonixProviderSettings({
+				providerConfigs: { reasonix: { reasoningEffort: "ultra" } },
+			});
+			expect(result.reasoningEffort).toBe("high");
+		});
+
+		it("maxOutputTokens NaN/Infinity/negative falls back to default", () => {
+			const r1 = getReasonixProviderSettings({
+				providerConfigs: { reasonix: { maxOutputTokens: NaN } },
+			});
+			expect(r1.maxOutputTokens).toBe(0);
+
+			const r2 = getReasonixProviderSettings({
+				providerConfigs: { reasonix: { maxOutputTokens: Infinity } },
+			});
+			expect(r2.maxOutputTokens).toBe(0);
+
+			const r3 = getReasonixProviderSettings({
+				providerConfigs: { reasonix: { maxOutputTokens: -5 } },
+			});
+			expect(r3.maxOutputTokens).toBe(0);
+		});
+
+		it("budgetUsd preserves null and rejects invalid types", () => {
+			// null is valid
+			const r1 = getReasonixProviderSettings({
+				providerConfigs: { reasonix: { budgetUsd: null } },
+			});
+			expect(r1.budgetUsd).toBeNull();
+
+			// string -> null
+			const r2 = getReasonixProviderSettings({
+				providerConfigs: { reasonix: { budgetUsd: "10" } },
+			});
+			expect(r2.budgetUsd).toBeNull();
+
+			// valid number preserved
+			const r3 = getReasonixProviderSettings({
+				providerConfigs: { reasonix: { budgetUsd: 5.5 } },
+			});
+			expect(r3.budgetUsd).toBe(5.5);
+		});
+
+		it("preserves valid falsy values: false, 0, empty string", () => {
+			const result = getReasonixProviderSettings({
+				providerConfigs: {
+					reasonix: {
+						memoryEnabled: false,
+						maxOutputTokens: 0,
+						baseUrl: "",
+						apiKey: "",
+					},
+				},
+			});
+			expect(result.memoryEnabled).toBe(false);
+			expect(result.maxOutputTokens).toBe(0);
+			expect(result.baseUrl).toBe("");
+			expect(result.apiKey).toBe("");
+		});
+
+		it("memoryEnabled non-boolean falls back to default true", () => {
+			const r1 = getReasonixProviderSettings({
+				providerConfigs: { reasonix: { memoryEnabled: "yes" } },
+			});
+			expect(r1.memoryEnabled).toBe(true);
+
+			const r2 = getReasonixProviderSettings({
+				providerConfigs: { reasonix: { memoryEnabled: 1 } },
+			});
+			expect(r2.memoryEnabled).toBe(true);
+		});
+
+		it("webToolsEnabled non-boolean falls back to default false", () => {
+			const result = getReasonixProviderSettings({
+				providerConfigs: { reasonix: { webToolsEnabled: "true" } },
+			});
+			expect(result.webToolsEnabled).toBe(false);
+		});
+
+		it("maxIterPerTurn non-positive falls back to default", () => {
+			const r1 = getReasonixProviderSettings({
+				providerConfigs: { reasonix: { maxIterPerTurn: 0 } },
+			});
+			expect(r1.maxIterPerTurn).toBe(50);
+
+			const r2 = getReasonixProviderSettings({
+				providerConfigs: { reasonix: { maxIterPerTurn: -1 } },
+			});
+			expect(r2.maxIterPerTurn).toBe(50);
+		});
+
+		it("valid configs are unchanged", () => {
+			const config = {
+				apiKey: "sk-custom",
+				baseUrl: "https://custom.api.com",
+				model: "deepseek-v4-pro",
+				reasoningEffort: "max" as const,
+				maxOutputTokens: 4096,
+				budgetUsd: 10.5,
+				maxIterPerTurn: 100,
+				lastModel: "deepseek-v4-pro",
+				environmentVariables: "FOO=bar",
+				environmentHash: "abc123",
+				memoryEnabled: false,
+				projectMemoryRoot: "/vault",
+				memoryHomeDir: "/home/.reasonix",
+				webToolsEnabled: true,
+				binaryPath: "/usr/bin/reasonix",
+			};
+			const result = getReasonixProviderSettings({
+				providerConfigs: { reasonix: config },
+			});
+			expect(result.apiKey).toBe("sk-custom");
+			expect(result.model).toBe("deepseek-v4-pro");
+			expect(result.maxOutputTokens).toBe(4096);
+			expect(result.budgetUsd).toBe(10.5);
+			expect(result.memoryEnabled).toBe(false);
+			expect(result.webToolsEnabled).toBe(true);
 		});
 	});
 });

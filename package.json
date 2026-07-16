@@ -1,11 +1,12 @@
 {
   "name": "reasonian",
-  "version": "2.0.0",
+  "version": "2.0.2",
   "description": "Reasonian — Reasonix (DeepSeek) embedded in Obsidian sidebar",
   "main": "main.js",
   "scripts": {
     "build:css": "node scripts/build-css.mjs",
     "dev": "npm run build:css && node esbuild.config.mjs",
+    "prebuild": "node scripts/bump-build.mjs",
     "build": "node scripts/build.mjs production",
     "verify:release": "node scripts/verify-release-assets.mjs",
     "verify:install": "node scripts/verify-obsidian-install.mjs",

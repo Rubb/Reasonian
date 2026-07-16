@@ -87,11 +87,9 @@ export class MentionDropdownController {
     if (externalContexts.length === 0) return;
 
     setTimeout(() => {
-      try {
-        externalContextScanner.scanPaths(externalContexts);
-      } catch {
+      void externalContextScanner.scanPaths(externalContexts).catch(() => {
         // Pre-scan is best-effort, ignore failures
-      }
+      });
     }, 0);
   }
 
@@ -201,7 +199,7 @@ export class MentionDropdownController {
     return false;
   }
 
-  private showMentionDropdown(searchText: string): void {
+  private async showMentionDropdown(searchText: string): Promise<void> {
     const searchLower = searchText.toLowerCase();
     this.filteredMentionItems = [];
     this.filteredContextFiles = [];
@@ -253,7 +251,7 @@ export class MentionDropdownController {
     }
 
     if (this.activeContextFilter && isFilterSearch) {
-      const contextFiles = externalContextScanner.scanPaths([this.activeContextFilter.contextRoot]);
+      const contextFiles = await externalContextScanner.scanPaths([this.activeContextFilter.contextRoot]);
       this.filteredContextFiles = contextFiles
         .filter(file => {
           const relativePath = file.relativePath.replace(/\\/g, '/');

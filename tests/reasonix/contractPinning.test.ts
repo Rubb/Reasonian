@@ -128,13 +128,13 @@ describe("Settings defaults pinning", () => {
 		);
 	});
 
-	it("defaults object has exactly 15 fields", () => {
-		expect(Object.keys(DEFAULT_REASONIX_PROVIDER_SETTINGS)).toHaveLength(15);
+	it("defaults object has exactly 16 fields", () => {
+		expect(Object.keys(DEFAULT_REASONIX_PROVIDER_SETTINGS)).toHaveLength(16);
 	});
 
-	it("getReasonixProviderSettings returns all 15 fields for empty input", () => {
+	it("getReasonixProviderSettings returns all 16 fields for empty input", () => {
 		const result = getReasonixProviderSettings({});
-		expect(Object.keys(result)).toHaveLength(15);
+		expect(Object.keys(result)).toHaveLength(16);
 	});
 });
 
