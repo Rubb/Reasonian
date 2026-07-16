@@ -139,7 +139,7 @@ export function findBestMentionLookupMatch(
 }
 
 export function createExternalContextLookupGetter(
-  getContextFiles: (contextRoot: string) => ExternalContextFile[]
+  getContextFiles: (contextRoot: string) => ExternalContextFile[] | Promise<ExternalContextFile[]>
 ): (contextRoot: string) => Map<string, string> {
   const lookupCache = new Map<string, Map<string, string>>();
 
@@ -147,7 +147,17 @@ export function createExternalContextLookupGetter(
     const cached = lookupCache.get(contextRoot);
     if (cached) return cached;
 
-    const lookup = buildExternalContextLookup(getContextFiles(contextRoot));
+    const result = getContextFiles(contextRoot);
+    if (result instanceof Promise) {
+      void result.then((files) => {
+        lookupCache.set(contextRoot, buildExternalContextLookup(files));
+      });
+      const empty = new Map<string, string>();
+      lookupCache.set(contextRoot, empty);
+      return empty;
+    }
+
+    const lookup = buildExternalContextLookup(result);
     lookupCache.set(contextRoot, lookup);
     return lookup;
   };

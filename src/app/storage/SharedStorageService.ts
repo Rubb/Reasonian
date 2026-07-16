@@ -17,7 +17,7 @@ export class SharedStorageService implements SharedAppStorage {
   constructor(plugin: Plugin) {
     this.plugin = plugin;
     this.adapter = new VaultFileAdapter(plugin.app);
-    this.claudianSettings = new ClaudianSettingsStorage(this.adapter);
+    this.claudianSettings = new ClaudianSettingsStorage(this.adapter, plugin);
     this.sessions = new SessionStorage(this.adapter);
   }
 

@@ -6,6 +6,7 @@
  */
 
 import type ClaudianPlugin from "../../../main";
+import { readApiKey } from "../../../app/settings/SecretMigration";
 import type {
 	InlineEditMode,
 	TitleGenerationService,
@@ -16,9 +17,64 @@ import type {
 	InlineEditResult,
 	RefineProgressCallback,
 } from "../../../core/providers/types";
-import { getProviderConfig } from "../../../core/providers/providerConfig";
+import { getReasonixProviderSettings } from "../settings";
 import type { InstructionRefineResult } from "../../../core/types";
+import {
+	DeepSeekRequestError,
+	isAbortError,
+	sendDeepSeekRequest,
+} from "./deepseekClient";
 import { AcpClient } from "../runtime/acpClient";
+
+// ---------------------------------------------------------------------------
+// Shared marker-based reply classification
+// ---------------------------------------------------------------------------
+
+/**
+ * Parse a RESULT / CLARIFICATION marker from the first non-empty line of a reply.
+ *
+ * - A first non-empty line matching "RESULT" (case-insensitive) marks a result.
+ * - A first non-empty line matching "CLARIFICATION" (case-insensitive) marks a clarification.
+ * - An empty marker body returns null (caller treats as error).
+ * - Unmarked (legacy) replies use a conservative keyword heuristic that does NOT
+ *   check for question marks, preventing punctuation-based false positives.
+ */
+function parseReplyKind(
+	reply: string,
+): { kind: "result" | "clarification"; content: string } | null {
+	const trimmed = reply.trim();
+	if (!trimmed) return null;
+
+	const firstLf = trimmed.indexOf("\n");
+	const firstLine =
+		firstLf === -1 ? trimmed : trimmed.slice(0, firstLf).trim();
+	const rest = firstLf === -1 ? "" : trimmed.slice(firstLf + 1);
+
+	if (/^RESULT$/i.test(firstLine)) {
+		return rest.trim() ? { kind: "result", content: rest } : null;
+	}
+	if (/^CLARIFICATION$/i.test(firstLine)) {
+		return rest.trim() ? { kind: "clarification", content: rest } : null;
+	}
+
+	// Fallback — unmarked reply, no question-mark check
+	const clarificationPhrases = [
+		"could you",
+		"please specify",
+		"what do you mean",
+		"more context",
+		"what exactly",
+		"which file",
+		"what kind",
+		"can you provide",
+	];
+	const lower = trimmed.toLowerCase();
+	if (clarificationPhrases.some((p) => lower.includes(p))) {
+		return { kind: "clarification", content: trimmed };
+	}
+
+	return { kind: "result", content: trimmed };
+}
 
 // ---------------------------------------------------------------------------
 // Title Generation
@@ -40,11 +96,8 @@ export class AcpTitleGenerationService implements TitleGenerationService {
 	): Promise<void> {
 		this.cancelled = false;
 
-		const settings = this.plugin.settings as Record<string, unknown>;
-		const providerConfig = getProviderConfig(settings, "reasonix");
-		const apiKey = typeof providerConfig.apiKey === "string"
-			? providerConfig.apiKey
-			: "";
+		const ps = getReasonixProviderSettings(this.plugin.settings as Record<string, unknown>);
+		const apiKey = readApiKey(this.plugin);
 		if (!apiKey) {
 			await callback(conversationId, {
 				success: false,
@@ -56,79 +109,41 @@ export class AcpTitleGenerationService implements TitleGenerationService {
 		const selectedTitleModel = typeof this.plugin.settings.titleGenerationModel === "string"
 			? this.plugin.settings.titleGenerationModel
 			: "";
-		const providerModel = typeof providerConfig.model === "string"
-			? providerConfig.model
-			: "";
-		const model = selectedTitleModel || providerModel || "deepseek-v4-flash";
-		const baseUrl = typeof providerConfig.baseUrl === "string" && providerConfig.baseUrl.trim()
-			? providerConfig.baseUrl.trim()
-			: "https://api.deepseek.com";
+		const model = selectedTitleModel || ps.model;
+		const baseUrl = ps.baseUrl;
 
 		this.abortController = new AbortController();
-		const signal = this.abortController.signal;
 		let timedOut = false;
-		const timeoutId = setTimeout(() => {
-			timedOut = true;
-			this.abortController?.abort();
-		}, 20_000);
 		const promptText = userMessage.length > 200
 			? `${userMessage.slice(0, 200)}...`
 			: userMessage;
 
 		try {
-			const response = await fetch(
-				`${baseUrl.replace(/\/+$/, "")}/v1/chat/completions`,
+			const reply = await sendDeepSeekRequest(
 				{
-					method: "POST",
-					headers: {
-						Authorization: `Bearer ${apiKey}`,
-						"Content-Type": "application/json",
-					},
-					body: JSON.stringify({
-						model,
-						messages: [
-							{
-								role: "system",
-								content:
-									"Generate a short conversation title. Return only the title text with no quotes, labels, or explanation.",
-							},
-							{
-								role: "user",
-								content: promptText,
-							},
-						],
-						max_tokens: 30,
-						temperature: 0.3,
-					}),
-					signal,
+					model,
+					messages: [
+						{
+							role: "system",
+							content:
+								"Generate a short conversation title. Return only the title text with no quotes, labels, or explanation.",
+						},
+						{ role: "user", content: promptText },
+					],
+					maxTokens: 30,
+					temperature: 0.3,
+					timeoutMs: 20_000,
+					errorLabel: "Title generation",
 				},
+				apiKey,
+				baseUrl,
+				this.abortController,
+				() => { timedOut = true; },
 			);
 
 			if (this.cancelled) return;
 
-			if (!response.ok) {
-				const errorBody = await response.text().catch(() => "");
-				const suffix = errorBody ? `: ${errorBody.slice(0, 200)}` : "";
-				await callback(conversationId, {
-					success: false,
-					error: `Title generation API error ${response.status} ${response.statusText}${suffix}`,
-				});
-				return;
-			}
-
-			const payload = (await response.json()) as {
-				choices?: Array<{ message?: { content?: string } }>;
-			};
-			const rawTitle = payload.choices?.[0]?.message?.content?.trim() ?? "";
-			if (!rawTitle) {
-				await callback(conversationId, {
-					success: false,
-					error: "Empty title returned by API",
-				});
-				return;
-			}
-
-			let title = rawTitle.replace(/^["'\s]+|["'\s]+$/g, "");
+			let title = reply.replace(/^["'\s]+|["'\s]+$/g, "");
 			if (title.length > 80) {
 				title = `${title.slice(0, 80)}...`;
 			}
@@ -136,12 +151,7 @@ export class AcpTitleGenerationService implements TitleGenerationService {
 			await callback(conversationId, { success: true, title });
 		} catch (error: unknown) {
 			if (this.cancelled) return;
-			if (
-				typeof error === "object" &&
-				error !== null &&
-				"name" in error &&
-				error.name === "AbortError"
-			) {
+			if (isAbortError(error)) {
 				if (timedOut) {
 					await callback(conversationId, {
 						success: false,
@@ -154,10 +164,11 @@ export class AcpTitleGenerationService implements TitleGenerationService {
 			const message = error instanceof Error ? error.message : String(error);
 			await callback(conversationId, {
 				success: false,
-				error: `Title generation failed: ${message}`,
+				error: error instanceof DeepSeekRequestError
+					? message
+					: `Title generation failed: ${message}`,
 			});
 		} finally {
-			clearTimeout(timeoutId);
 			this.abortController = null;
 		}
 	}
@@ -190,25 +201,18 @@ export class AcpInstructionRefineService implements InstructionRefineService {
 
 	/**
 	 * Classify the API reply as a refined instruction or a clarifying question.
-	 * Uses a heuristic: presence of "?" combined with clarification-related keywords.
-	 * The system prompt instructs the model to return only the refined instruction
-	 * without commentary, so false positives are rare.
+	 * Uses the explicit RESULT / CLARIFICATION response marker, with the shared
+	 * conservative compatibility fallback for unmarked legacy replies.
 	 */
 	private classifyReply(reply: string): InstructionRefineResult {
-		const clarificationIndicators = [
-			"?", "clarify", "what do you mean", "could you", "please specify",
-			"more context", "more information", "what exactly", "which file",
-			"what kind", "can you provide",
-		];
-		const lower = reply.toLowerCase();
-		const isClarification =
-			reply.includes("?") &&
-			clarificationIndicators.some((ind) => lower.includes(ind));
-
-		if (isClarification) {
-			return { success: true, clarification: reply };
+		const parsed = parseReplyKind(reply);
+		if (!parsed) {
+			return { success: false, error: "Empty RESULT/CLARIFICATION body" };
 		}
-		return { success: true, refinedInstruction: reply };
+		if (parsed.kind === "clarification") {
+			return { success: true, clarification: parsed.content };
+		}
+		return { success: true, refinedInstruction: parsed.content };
 	}
 
 	async refineInstruction(
@@ -219,103 +223,72 @@ export class AcpInstructionRefineService implements InstructionRefineService {
 		this.cancelled = false;
 		this.conversationHistory = [];
 
-		const settings = this.plugin.settings as Record<string, unknown>;
-		const providerConfig = getProviderConfig(settings, "reasonix");
-		const apiKey =
-			typeof providerConfig.apiKey === "string" ? providerConfig.apiKey : "";
+		const ps = getReasonixProviderSettings(this.plugin.settings as Record<string, unknown>);
+		const apiKey = readApiKey(this.plugin);
 		if (!apiKey) {
 			return { success: false, error: "No API key configured for instruction refinement" };
 		}
 
-		const model =
-			typeof providerConfig.model === "string" && providerConfig.model
-				? providerConfig.model
-				: "deepseek-v4-flash";
-		const baseUrl =
-			typeof providerConfig.baseUrl === "string" && providerConfig.baseUrl.trim()
-				? providerConfig.baseUrl.trim()
-				: "https://api.deepseek.com";
+		const model = ps.model;
+		const baseUrl = ps.baseUrl;
 
 		this.abortController = new AbortController();
-		const signal = this.abortController.signal;
 		let timedOut = false;
-		const timeoutId = setTimeout(() => {
-			timedOut = true;
-			this.abortController?.abort();
-		}, 30_000);
+		const userMsg = `Please refine the following instruction for a coding agent:\n\n${rawInstruction}`;
 
 		try {
-			const userMsg = `Please refine the following instruction for a coding agent:\n\n${rawInstruction}`;
-			this.conversationHistory.push({ role: "user", content: userMsg });
-
-			const response = await fetch(
-				`${baseUrl.replace(/\/+$/, "")}/v1/chat/completions`,
+			const reply = await sendDeepSeekRequest(
 				{
-					method: "POST",
-					headers: {
-						Authorization: `Bearer ${apiKey}`,
-						"Content-Type": "application/json",
-					},
-					body: JSON.stringify({
-						model,
-						messages: [
-							{
-								role: "system",
-								content:
-									"You are an instruction refinement assistant. Your task is to take a raw user instruction for a coding agent and refine it into a clear, specific, actionable request. " +
-									"If the instruction is already clear and specific, return the refined instruction without commentary. " +
-									"If the instruction is ambiguous or missing critical details, ask a clarifying question instead. " +
-									"Return your response as plain text — do not use JSON, labels, or markup.",
-							},
-							{ role: "user", content: userMsg },
-						],
-						max_tokens: 512,
-						temperature: 0.3,
-					}),
-					signal,
+					model,
+					messages: [
+						{
+							role: "system",
+							content:
+								"You are an instruction refinement assistant. Your task is to take a raw user instruction for a coding agent and refine it into a clear, specific, actionable request. " +
+								"If the instruction is already clear and specific, return the refined instruction without commentary. " +
+								"If the instruction is ambiguous or missing critical details, ask a clarifying question instead. " +
+								"Begin your response with exactly RESULT or CLARIFICATION on its own line, followed by the content.",
+						},
+						{ role: "user", content: userMsg },
+					],
+					maxTokens: 512,
+					temperature: 0.3,
+					timeoutMs: 30_000,
+					errorLabel: "Instruction refinement",
 				},
+				apiKey,
+				baseUrl,
+				this.abortController,
+				() => { timedOut = true; },
 			);
 
 			if (this.cancelled) return { success: false, error: "Instruction refinement cancelled" };
 
-			if (!response.ok) {
-				const errorBody = await response.text().catch(() => "");
-				const suffix = errorBody ? `: ${errorBody.slice(0, 200)}` : "";
-				return {
-					success: false,
-					error: `Instruction refinement API error ${response.status}${suffix}`,
-				};
-			}
+			const result = this.classifyReply(reply);
+			if (!result.success) return result;
 
-			const payload = (await response.json()) as {
-				choices?: Array<{ message?: { content?: string } }>;
-			};
-			const reply = payload.choices?.[0]?.message?.content?.trim() ?? "";
+			this.conversationHistory.push(
+				{ role: "user", content: userMsg },
+				{ role: "assistant", content: reply },
+			);
 
-			if (!reply) {
-				return { success: false, error: "Empty response from API" };
-			}
-
-			this.conversationHistory.push({ role: "assistant", content: reply });
-
-			return this.classifyReply(reply);
+			return result;
 		} catch (error: unknown) {
 			if (this.cancelled) return { success: false, error: "Instruction refinement cancelled" };
-			if (
-				typeof error === "object" &&
-				error !== null &&
-				"name" in error &&
-				error.name === "AbortError"
-			) {
+			if (isAbortError(error)) {
 				if (timedOut) {
 					return { success: false, error: "Instruction refinement timed out after 30 seconds" };
 				}
 				return { success: false, error: "Instruction refinement cancelled" };
 			}
 			const message = error instanceof Error ? error.message : String(error);
-			return { success: false, error: `Instruction refinement failed: ${message}` };
+			return {
+				success: false,
+				error: error instanceof DeepSeekRequestError
+					? message
+					: `Instruction refinement failed: ${message}`,
+			};
 		} finally {
-			clearTimeout(timeoutId);
 			this.abortController = null;
 		}
 	}
@@ -326,103 +299,71 @@ export class AcpInstructionRefineService implements InstructionRefineService {
 	): Promise<InstructionRefineResult> {
 		if (this.cancelled) return { success: false, error: "Instruction refinement cancelled" };
 
-		const settings = this.plugin.settings as Record<string, unknown>;
-		const providerConfig = getProviderConfig(settings, "reasonix");
-		const apiKey =
-			typeof providerConfig.apiKey === "string" ? providerConfig.apiKey : "";
+		const ps = getReasonixProviderSettings(this.plugin.settings as Record<string, unknown>);
+		const apiKey = readApiKey(this.plugin);
 		if (!apiKey) {
 			return { success: false, error: "No API key configured for instruction refinement" };
 		}
 
-		const model =
-			typeof providerConfig.model === "string" && providerConfig.model
-				? providerConfig.model
-				: "deepseek-v4-flash";
-		const baseUrl =
-			typeof providerConfig.baseUrl === "string" && providerConfig.baseUrl.trim()
-				? providerConfig.baseUrl.trim()
-				: "https://api.deepseek.com";
+		const model = ps.model;
+		const baseUrl = ps.baseUrl;
 
 		this.abortController = new AbortController();
-		const signal = this.abortController.signal;
 		let timedOut = false;
-		const timeoutId = setTimeout(() => {
-			timedOut = true;
-			this.abortController?.abort();
-		}, 20_000);
+		const pendingUserTurn = { role: "user" as const, content: message };
+		const messages = [
+			{
+				role: "system" as const,
+				content:
+					"You are an instruction refinement assistant. Continue the conversation with the user to help refine their instruction. " +
+					"If the user has provided enough detail, produce the refined instruction. " +
+					"If you still need more information, ask another clarifying question. " +
+					"Begin your response with exactly RESULT or CLARIFICATION on its own line, followed by the content.",
+			},
+			...this.conversationHistory,
+			pendingUserTurn,
+		];
 
 		try {
-			this.conversationHistory.push({ role: "user", content: message });
-			const messages = [
+			const reply = await sendDeepSeekRequest(
 				{
-					role: "system" as const,
-					content:
-						"You are an instruction refinement assistant. Continue the conversation with the user to help refine their instruction. " +
-						"If the user has provided enough detail, produce the refined instruction. " +
-						"If you still need more information, ask another clarifying question. " +
-						"Return your response as plain text — do not use JSON, labels, or markup.",
+					model,
+					messages,
+					maxTokens: 512,
+					temperature: 0.3,
+					timeoutMs: 20_000,
+					errorLabel: "Instruction refinement",
 				},
-				...this.conversationHistory.map((m) => ({
-					role: m.role as "user" | "assistant",
-					content: m.content,
-				})),
-			];
-
-			const response = await fetch(
-				`${baseUrl.replace(/\/+$/, "")}/v1/chat/completions`,
-				{
-					method: "POST",
-					headers: {
-						Authorization: `Bearer ${apiKey}`,
-						"Content-Type": "application/json",
-					},
-					body: JSON.stringify({ model, messages, max_tokens: 512, temperature: 0.3 }),
-					signal,
-				},
+				apiKey,
+				baseUrl,
+				this.abortController,
+				() => { timedOut = true; },
 			);
 
 			if (this.cancelled) return { success: false, error: "Instruction refinement cancelled" };
 
-			if (!response.ok) {
-				const errorBody = await response.text().catch(() => "");
-				const suffix = errorBody ? `: ${errorBody.slice(0, 200)}` : "";
-				return {
-					success: false,
-					error: `Instruction refinement API error ${response.status}${suffix}`,
-				};
-			}
+			const result = this.classifyReply(reply);
+			if (!result.success) return result;
 
-			const payload = (await response.json()) as {
-				choices?: Array<{ message?: { content?: string } }>;
-			};
-			const reply = payload.choices?.[0]?.message?.content?.trim() ?? "";
+			this.conversationHistory.push(pendingUserTurn, { role: "assistant", content: reply });
 
-			if (!reply) {
-				return { success: false, error: "Empty response from API" };
-			}
-
-			this.conversationHistory.push({ role: "assistant", content: reply });
-
-			return this.classifyReply(reply);
+			return result;
 		} catch (error: unknown) {
-			// Roll back the user message on failure to keep history coherent
-			this.conversationHistory.pop();
 			if (this.cancelled) return { success: false, error: "Instruction refinement cancelled" };
-			if (
-				typeof error === "object" &&
-				error !== null &&
-				"name" in error &&
-				error.name === "AbortError"
-			) {
+			if (isAbortError(error)) {
 				if (timedOut) {
 					return { success: false, error: "Instruction refinement timed out after 20 seconds" };
 				}
 				return { success: false, error: "Instruction refinement cancelled" };
 			}
 			const message = error instanceof Error ? error.message : String(error);
-			return { success: false, error: `Instruction refinement failed: ${message}` };
+			return {
+				success: false,
+				error: error instanceof DeepSeekRequestError
+					? message
+					: `Instruction refinement failed: ${message}`,
+			};
 		} finally {
-			clearTimeout(timeoutId);
 			this.abortController = null;
 		}
 	}
@@ -462,70 +403,70 @@ export class AcpInlineEditService implements InlineEditService {
 		this.currentMode = request.mode;
 		this.currentNotePath = request.notePath;
 
-		const settings = this.plugin.settings as Record<string, unknown>;
-		const providerConfig = getProviderConfig(settings, "reasonix");
-		const apiKey =
-			typeof providerConfig.apiKey === "string" ? providerConfig.apiKey : "";
+		const ps = getReasonixProviderSettings(this.plugin.settings as Record<string, unknown>);
+		const apiKey = readApiKey(this.plugin);
 		if (!apiKey) {
 			return { success: false, error: "No API key configured for inline editing" };
 		}
 
-		const model =
-			typeof providerConfig.model === "string" && providerConfig.model
-				? providerConfig.model
-				: "deepseek-v4-flash";
+		const model = ps.model;
 
 		this.abortController = new AbortController();
-		const signal = this.abortController.signal;
 		let timedOut = false;
-		const timeoutId = setTimeout(() => {
-			timedOut = true;
-			this.abortController?.abort();
-		}, 30_000);
+		const prompt = this.buildEditPrompt(request);
+		const pendingUserTurn = { role: "user" as const, content: prompt };
+		const messages = [
+			{
+				role: "system" as const,
+				content:
+					"You are an inline editing assistant for Obsidian notes. You help users edit text in their notes. " +
+					"Given an instruction and the selected text or cursor context, produce the edited or inserted text directly. " +
+					"Begin your response with exactly RESULT or CLARIFICATION on its own line, followed by the content. " +
+					"If the instruction is ambiguous or you need more information, ask a clarifying question instead.",
+			},
+			pendingUserTurn,
+		];
 
 		try {
-			const prompt = this.buildEditPrompt(request);
-			this.conversationHistory.push({ role: "user", content: prompt });
-
-			const response = await this.callApi(model, signal, prompt);
+			const reply = await sendDeepSeekRequest(
+				{
+					model,
+					messages,
+					maxTokens: 2048,
+					temperature: 0.3,
+					timeoutMs: 30_000,
+					errorLabel: "Inline edit",
+				},
+				apiKey,
+				ps.baseUrl,
+				this.abortController,
+				() => { timedOut = true; },
+			);
 
 			if (this.cancelled) return { success: false, error: "Inline edit cancelled" };
 
-			if (!response.ok) {
-				const errorBody = await response.text().catch(() => "");
-				const suffix = errorBody ? `: ${errorBody.slice(0, 200)}` : "";
-				return {
-					success: false,
-					error: `Inline edit API error ${response.status}${suffix}`,
-				};
-			}
+			const result = this.classifyInlineEditReply(reply, request.mode);
+			if (!result.success) return result;
 
-			const reply = await this.parseReply(response);
+			this.conversationHistory.push(pendingUserTurn, { role: "assistant", content: reply });
 
-			if (!reply) {
-				return { success: false, error: "Empty response from API" };
-			}
-
-			this.conversationHistory.push({ role: "assistant", content: reply });
-
-			return this.classifyInlineEditReply(reply, request.mode);
+			return result;
 		} catch (error: unknown) {
 			if (this.cancelled) return { success: false, error: "Inline edit cancelled" };
-			if (
-				typeof error === "object" &&
-				error !== null &&
-				"name" in error &&
-				error.name === "AbortError"
-			) {
+			if (isAbortError(error)) {
 				if (timedOut) {
 					return { success: false, error: "Inline edit timed out after 30 seconds" };
 				}
 				return { success: false, error: "Inline edit cancelled" };
 			}
 			const message = error instanceof Error ? error.message : String(error);
-			return { success: false, error: `Inline edit failed: ${message}` };
+			return {
+				success: false,
+				error: error instanceof DeepSeekRequestError
+					? message
+					: `Inline edit failed: ${message}`,
+			};
 		} finally {
-			clearTimeout(timeoutId);
 			this.abortController = null;
 		}
 	}
@@ -536,35 +477,24 @@ export class AcpInlineEditService implements InlineEditService {
 	): Promise<InlineEditResult> {
 		if (this.cancelled) return { success: false, error: "Inline edit cancelled" };
 
-		const settings = this.plugin.settings as Record<string, unknown>;
-		const providerConfig = getProviderConfig(settings, "reasonix");
-		const apiKey =
-			typeof providerConfig.apiKey === "string" ? providerConfig.apiKey : "";
+		const ps = getReasonixProviderSettings(this.plugin.settings as Record<string, unknown>);
+		const apiKey = readApiKey(this.plugin);
 		if (!apiKey) {
 			return { success: false, error: "No API key configured for inline editing" };
 		}
 
-		const model =
-			typeof providerConfig.model === "string" && providerConfig.model
-				? providerConfig.model
-				: "deepseek-v4-flash";
+		const model = ps.model;
 
 		this.abortController = new AbortController();
-		const signal = this.abortController.signal;
 		let timedOut = false;
-		const timeoutId = setTimeout(() => {
-			timedOut = true;
-			this.abortController?.abort();
-		}, 20_000);
 
 		try {
-			this.conversationHistory.push({ role: "user", content: message });
-
 			const contextSection =
 				contextFiles && contextFiles.length > 0
 					? `\n\nContext files:\n${contextFiles.map((f) => `- ${f}`).join("\n")}`
 					: "";
 			const userContent = contextSection ? `${message}\n${contextSection}` : message;
+			const pendingUserTurn = { role: "user" as const, content: userContent };
 
 			const messages = [
 				{
@@ -573,69 +503,51 @@ export class AcpInlineEditService implements InlineEditService {
 						"You are an inline editing assistant. Continue working with the user to edit the text. " +
 						"If the user has provided enough detail, return the final edited/inserted text directly. " +
 						"If you still need more information, ask a clarifying question. " +
-						"Return your response as plain text — do not use JSON, labels, or markup.",
+						"Begin your response with exactly RESULT or CLARIFICATION on its own line, followed by the content.",
 				},
-				...this.conversationHistory.map((m) => ({
-					role: m.role as "user" | "assistant",
-					content: m.content,
-				})),
+				...this.conversationHistory,
+				pendingUserTurn,
 			];
 
-			const response = await fetch(
-				`${this.getBaseUrl().replace(/\/+$/, "")}/v1/chat/completions`,
+			const reply = await sendDeepSeekRequest(
 				{
-					method: "POST",
-					headers: {
-						Authorization: `Bearer ${apiKey}`,
-						"Content-Type": "application/json",
-					},
-					body: JSON.stringify({ model, messages, max_tokens: 2048, temperature: 0.3 }),
-					signal,
+					model,
+					messages,
+					maxTokens: 2048,
+					temperature: 0.3,
+					timeoutMs: 20_000,
+					errorLabel: "Inline edit",
 				},
+				apiKey,
+				ps.baseUrl,
+				this.abortController,
+				() => { timedOut = true; },
 			);
 
 			if (this.cancelled) return { success: false, error: "Inline edit cancelled" };
 
-			if (!response.ok) {
-				const errorBody = await response.text().catch(() => "");
-				const suffix = errorBody ? `: ${errorBody.slice(0, 200)}` : "";
-				return {
-					success: false,
-					error: `Inline edit API error ${response.status}${suffix}`,
-				};
-			}
+			const result = this.classifyInlineEditReply(reply, this.currentMode);
+			if (!result.success) return result;
 
-			const payload = (await response.json()) as {
-				choices?: Array<{ message?: { content?: string } }>;
-			};
-			const reply = payload.choices?.[0]?.message?.content?.trim() ?? "";
+			this.conversationHistory.push(pendingUserTurn, { role: "assistant", content: reply });
 
-			if (!reply) {
-				return { success: false, error: "Empty response from API" };
-			}
-
-			this.conversationHistory.push({ role: "assistant", content: reply });
-
-			return this.classifyInlineEditReply(reply, this.currentMode);
+			return result;
 		} catch (error: unknown) {
-			// Roll back the user message on failure to keep history coherent
-			this.conversationHistory.pop();
 			if (this.cancelled) return { success: false, error: "Inline edit cancelled" };
-			if (
-				typeof error === "object" &&
-				error !== null &&
-				"name" in error &&
-				error.name === "AbortError"
-			) {
+			if (isAbortError(error)) {
 				if (timedOut) {
 					return { success: false, error: "Inline edit timed out after 20 seconds" };
 				}
 				return { success: false, error: "Inline edit cancelled" };
 			}
 			const message = error instanceof Error ? error.message : String(error);
-			return { success: false, error: `Inline edit failed: ${message}` };
+			return {
+				success: false,
+				error: error instanceof DeepSeekRequestError
+					? message
+					: `Inline edit failed: ${message}`,
+			};
 		} finally {
-			clearTimeout(timeoutId);
 			this.abortController = null;
 		}
 	}
@@ -649,16 +561,6 @@ export class AcpInlineEditService implements InlineEditService {
 	// -----------------------------------------------------------------------
 	// Private helpers
 	// -----------------------------------------------------------------------
-
-	private getBaseUrl(): string {
-		const settings = this.plugin.settings as Record<string, unknown>;
-		const providerConfig = getProviderConfig(settings, "reasonix");
-		const baseUrl =
-			typeof providerConfig.baseUrl === "string" && providerConfig.baseUrl.trim()
-				? providerConfig.baseUrl.trim()
-				: "https://api.deepseek.com";
-		return baseUrl;
-	}
 
 	private buildEditPrompt(request: InlineEditRequest): string {
 		const contextSection =
@@ -693,70 +595,20 @@ export class AcpInlineEditService implements InlineEditService {
 			.filter(Boolean)
 			.join("\n");
 	}
-
-	private async callApi(model: string, signal: AbortSignal, prompt: string): Promise<Response> {
-		return fetch(
-			`${this.getBaseUrl().replace(/\/+$/, "")}/v1/chat/completions`,
-			{
-				method: "POST",
-				headers: {
-					Authorization: `Bearer ${this.getApiKey()}`,
-					"Content-Type": "application/json",
-				},
-				body: JSON.stringify({
-					model,
-					messages: [
-						{
-							role: "system",
-							content:
-								"You are an inline editing assistant for Obsidian notes. You help users edit text in their notes. " +
-								"Given an instruction and the selected text or cursor context, produce the edited or inserted text directly. " +
-								"Return ONLY the edited/inserted text with no labels, quotes, or explanation. " +
-								"If the instruction is ambiguous or you need more information, ask a clarifying question instead.",
-						},
-						{ role: "user", content: prompt },
-					],
-					max_tokens: 2048,
-					temperature: 0.3,
-				}),
-				signal,
-			},
-		);
-	}
-
-	private getApiKey(): string {
-		const settings = this.plugin.settings as Record<string, unknown>;
-		const providerConfig = getProviderConfig(settings, "reasonix");
-		return typeof providerConfig.apiKey === "string" ? providerConfig.apiKey : "";
-	}
-
-	private async parseReply(response: Response): Promise<string> {
-		const payload = (await response.json()) as {
-			choices?: Array<{ message?: { content?: string } }>;
-		};
-		return payload.choices?.[0]?.message?.content?.trim() ?? "";
-	}
-
 	private classifyInlineEditReply(reply: string, mode: InlineEditMode): InlineEditResult {
-		const clarificationIndicators = [
-			"?", "clarify", "what do you mean", "could you", "please specify",
-			"more context", "more information", "what exactly", "which file",
-			"what kind", "can you provide",
-		];
-		const lower = reply.toLowerCase();
-		const isClarification =
-			reply.includes("?") &&
-			clarificationIndicators.some((ind) => lower.includes(ind));
-
-		if (isClarification) {
-			return { success: true, clarification: reply };
+		const parsed = parseReplyKind(reply);
+		if (!parsed) {
+			return { success: false, error: "Empty RESULT/CLARIFICATION body" };
+		}
+		if (parsed.kind === "clarification") {
+			return { success: true, clarification: parsed.content };
 		}
 
 		if (mode === "cursor") {
-			return { success: true, insertedText: reply };
+			return { success: true, insertedText: parsed.content };
 		}
 
-		return { success: true, editedText: reply };
+		return { success: true, editedText: parsed.content };
 	}
 }
 

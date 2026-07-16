@@ -26,6 +26,7 @@ import type {
 	AcpInitializeResult,
 	AcpSessionNewParams,
 	AcpSessionNewResult,
+	AcpMcpServerSpec,
 	AcpSessionLoadParams,
 	AcpSessionLoadResult,
 	AcpSessionPromptParams,
@@ -107,6 +108,8 @@ export interface AcpClientOptions {
 	defaultCwd?: string;
 	/** Timeout in ms for JSON-RPC requests (default: 30_000). */
 	requestTimeoutMs?: number;
+	/** Timeout in ms for session/prompt turns (default: 10 minutes). */
+	promptTimeoutMs?: number;
 	/** Timeout in ms for binary spawn (default: 10_000). */
 	spawnTimeoutMs?: number;
 	/** ACP handshake client info */
@@ -168,8 +171,9 @@ export class AcpClient {
 			binaryPath: options.binaryPath ?? "",
 			defaultCwd: options.defaultCwd ?? process.cwd(),
 			requestTimeoutMs: options.requestTimeoutMs ?? 30_000,
+			promptTimeoutMs: options.promptTimeoutMs ?? 10 * 60_000,
 			spawnTimeoutMs: options.spawnTimeoutMs ?? 10_000,
-			clientInfo: options.clientInfo ?? { name: "Reasonian", version: "0.1.0" },
+			clientInfo: options.clientInfo ?? { name: "Reasonian", version: "2.0.0" },
 			fsProxy: options.fsProxy ?? true,
 			terminalCapable: options.terminalCapable ?? false,
 			apiKey: options.apiKey ?? "",
@@ -319,11 +323,15 @@ export class AcpClient {
 	/**
 	 * Open a new agent session.
 	 */
-	async createSession(cwd?: string): Promise<AcpSessionNewResult> {
+	async createSession(
+		cwd?: string,
+		mcpServers?: AcpMcpServerSpec[],
+	): Promise<AcpSessionNewResult> {
 		this.ensureHandshake();
 
 		const params: AcpSessionNewParams = {
 			cwd: cwd ?? this.options.defaultCwd,
+			...(mcpServers ? { mcpServers } : {}),
 		};
 
 		const result = await this.request<AcpSessionNewResult>(
@@ -366,10 +374,14 @@ export class AcpClient {
 		this.ensureHandshake();
 		this.ensureSession();
 
-		return this.request<AcpSessionPromptResult>("session/prompt", {
-			sessionId: this._sessionId,
-			prompt: prompt.prompt,
-		});
+		return this.request<AcpSessionPromptResult>(
+			"session/prompt",
+			{
+				sessionId: this._sessionId,
+				prompt: prompt.prompt,
+			},
+			this.options.promptTimeoutMs,
+		);
 	}
 
 	/**
@@ -400,7 +412,54 @@ export class AcpClient {
 	}
 
 	/**
+	 * Set a session config option (e.g. reasoning_effort).
+	 * Sends `session/set_config_option` to the binary.
+	 */
+	async setConfigOption(configId: string, value: string): Promise<void> {
+		this.ensureHandshake();
+		this.ensureSession();
+
+		await this.request<Record<string, never>>("session/set_config_option", {
+			sessionId: this._sessionId,
+			configId,
+			value,
+		});
+	}
+
+	/**
+	 * Set the session operating mode (default, plan, auto).
+	 * Sends `session/set_mode` to the binary.
+	 */
+	async setMode(modeId: string): Promise<void> {
+		this.ensureHandshake();
+		this.ensureSession();
+
+		await this.request<Record<string, never>>("session/set_mode", {
+			sessionId: this._sessionId,
+			modeId,
+		});
+	}
+
+	/**
+	 * Switch the session model mid-session.
+	 * Sends `session/set_config_option(id:"model", value:modelId)` to the binary.
+	 * The binary rebuilds the controller with the new model and adopts existing history.
+	 */
+	async setModel(modelId: string): Promise<void> {
+		this.ensureHandshake();
+		this.ensureSession();
+
+		await this.request<Record<string, never>>("session/set_config_option", {
+			sessionId: this._sessionId,
+			configId: "model",
+			value: modelId,
+		});
+	}
+
+	/**
 	 * Register a handler for a permission response round-trip.
+	 * @deprecated This notification-format method is vestigial.
+	 * Permission responses are handled via JSON-RPC response in `handleAgentRequest()`.
 	 */
 	respondToPermission(
 		sessionId: string,
@@ -450,6 +509,7 @@ export class AcpClient {
 
 		this.streamListeners.clear();
 		this._handshakeComplete = false;
+		const closingSessionId = this._sessionId;
 		this._sessionId = null;
 
 		if (this.readline) {
@@ -460,9 +520,9 @@ export class AcpClient {
 		if (this.process && this.process.exitCode === null) {
 			// Graceful shutdown
 			try {
-				if (this._sessionId) {
+				if (closingSessionId) {
 					this.sendNotification("session/close", {
-						sessionId: this._sessionId,
+						sessionId: closingSessionId,
 					} satisfies AcpSessionCloseParams);
 				}
 			} catch {
@@ -543,6 +603,9 @@ export class AcpClient {
 
 		return new Promise<void>((resolve, reject) => {
 			const timeout = setTimeout(() => {
+				if (this.process && this.process.exitCode === null) {
+					this.process.kill("SIGTERM");
+				}
 				reject(new AcpTimeoutError("spawn", this.options.spawnTimeoutMs));
 			}, this.options.spawnTimeoutMs);
 
@@ -552,17 +615,28 @@ export class AcpClient {
 					process.platform === "win32" &&
 					(binaryPath.endsWith(".cmd") || binaryPath.endsWith(".bat"));
 
+				// On Windows, .mjs/.js files must be spawned via node (not directly)
+				const isScript =
+					process.platform === "win32" &&
+					(binaryPath.endsWith(".mjs") ||
+						binaryPath.endsWith(".js") ||
+						binaryPath.endsWith(".cjs"));
+
 				const args = [REASONIX_SERVE_COMMAND];
 				if (this.options.model) {
 					args.push("--model", this.options.model);
 				}
-				this.process = spawn(binaryPath, args, {
+
+				const spawnCmd = isScript ? process.execPath : binaryPath;
+				const spawnArgs = isScript ? [binaryPath, ...args] : args;
+
+				this.process = spawn(spawnCmd, spawnArgs, {
 					stdio: ["pipe", "pipe", "pipe"],
 					shell: needsShell || undefined,
 					env: {
 						...process.env,
-						// Required in Electron renderer context
-						ELECTRON_RUN_AS_NODE: "1",
+						// Only needed when spawning Node.js scripts inside Electron
+						...(isScript ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
 						// Pass API key if configured
 						...(this.options.apiKey
 							? { DEEPSEEK_API_KEY: this.options.apiKey }
@@ -640,13 +714,16 @@ export class AcpClient {
 		try {
 			parsed = JSON.parse(line);
 		} catch {
-			// Malformed JSON — ignore
+			console.debug("[acpClient] Malformed JSON line:", line.substring(0, 200));
 			return;
 		}
 
 		const msg = parsed as Record<string, unknown>;
 
-		if (!msg || typeof msg !== "object") return;
+		if (!msg || typeof msg !== "object") {
+			console.debug("[acpClient] Parsed JSON is not an object:", typeof parsed);
+			return;
+		}
 
 		const hasId = "id" in msg;
 		const hasMethod = "method" in msg && typeof msg.method === "string";
@@ -663,7 +740,14 @@ export class AcpClient {
 						isSessionUpdateNotification(update)
 					) {
 						this.emitStreamEvent(update);
+					} else {
+						console.debug(
+							"[acpClient] Malformed session/update notification — missing or invalid update field:",
+							JSON.stringify(params).substring(0, 200),
+						);
 					}
+				} else {
+					console.debug("[acpClient] Unknown notification method:", msg.method);
 				}
 				return;
 			}
@@ -674,7 +758,7 @@ export class AcpClient {
 				return;
 			}
 
-			// Unknown method with id — just ignore
+			console.debug("[acpClient] Unknown request method:", msg.method);
 			return;
 		}
 
@@ -696,17 +780,26 @@ export class AcpClient {
 				} else {
 					resolver.resolve(response.result);
 				}
+			} else {
+				console.debug(
+					"[acpClient] Orphaned response — no pending request for id:",
+					response.id,
+				);
 			}
 			return;
 		}
 
 		// Unknown message — silently ignore
+		console.debug(
+			"[acpClient] Unknown message format:",
+			JSON.stringify(msg).substring(0, 200),
+		);
 	}
 
 	/**
 	 * Send a JSON-RPC request and wait for the response.
 	 */
-	private request<T>(method: string, params: unknown): Promise<T> {
+	private request<T>(method: string, params: unknown, timeoutMs = this.options.requestTimeoutMs): Promise<T> {
 		return new Promise<T>((resolve, reject) => {
 			const id = this.nextId++;
 			const request: JsonRpcRequest = {
@@ -718,8 +811,8 @@ export class AcpClient {
 
 			const timeout = setTimeout(() => {
 				this.pending.delete(id);
-				reject(new AcpTimeoutError(method, this.options.requestTimeoutMs));
-			}, this.options.requestTimeoutMs);
+				reject(new AcpTimeoutError(method, timeoutMs));
+			}, timeoutMs);
 
 			this.pending.set(id, {
 				resolve: resolve as (v: unknown) => void,
@@ -760,7 +853,8 @@ export class AcpClient {
 	 * Emit a session/update event to all registered listeners.
 	 */
 	private emitStreamEvent(event: AcpSessionUpdateVariant): void {
-		for (const listener of this.streamListeners) {
+		const listeners = [...this.streamListeners];
+		for (const listener of listeners) {
 			try {
 				listener(event);
 			} catch {
@@ -796,6 +890,15 @@ export class AcpClient {
 								},
 							});
 						});
+				} else {
+					this.writeLine({
+						jsonrpc: JSON_RPC,
+						id: (request as unknown as JsonRpcRequest).id,
+						error: {
+							code: -32601,
+							message: "Permission handling not supported",
+						},
+					});
 				}
 				break;
 			}

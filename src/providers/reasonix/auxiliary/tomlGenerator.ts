@@ -1,12 +1,19 @@
 /**
  * TOML generation utility for reasonix.toml.
  * Creates a vault-safe Reasonix config file with sensible defaults.
+ *
+ * Uses smol-toml to encode the dynamic workspace path while preserving the
+ * established, human-oriented template and comments.
  */
+
+import { stringify } from "smol-toml";
 
 /**
  * Generate the content of a reasonix.toml file with vault-safe defaults.
  */
 export function generateReasonixTomlContent(vaultPath: string): string {
+	const workspaceRoot = stringify({ workspace_root: vaultPath }).trim();
+
 	return `# Reasonix configuration
 # This file controls the Reasonix binary's behavior.
 # See https://github.com/esengine/DeepSeek-Reasonix for full documentation.
@@ -40,7 +47,7 @@ mode = "ask"
 
 [sandbox]
 # Restrict the agent's filesystem access to the vault root
-workspace_root = "${vaultPath.replace(/\\/g, "\\\\")}"
+${workspaceRoot}
 
 # Allow the agent to write anywhere within the workspace
 # allow_write = true
@@ -58,12 +65,17 @@ bash_timeout_seconds = 120
 }
 
 /**
- * Get the target path for reasonix.toml within the vault.
+ * Get the vault-relative path for the .reasonix directory.
+ * This is a vault-relative path suitable for DataAdapter operations.
  */
-export function getReasonixTomlPath(vaultPath: string): string {
-	return `${vaultPath}/.reasonix`.replace(/\\/g, "/");
+export function getReasonixTomlPath(): string {
+	return ".reasonix";
 }
 
-export function getReasonixTomlFilePath(vaultPath: string): string {
-	return `${getReasonixTomlPath(vaultPath)}/reasonix.toml`;
+/**
+ * Get the vault-relative path for the reasonix.toml file within the vault.
+ * This is a vault-relative path suitable for DataAdapter operations.
+ */
+export function getReasonixTomlFilePath(): string {
+	return ".reasonix/reasonix.toml";
 }

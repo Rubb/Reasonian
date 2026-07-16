@@ -1,8 +1,8 @@
 {
   "id": "reasonian",
   "name": "Reasonian",
-  "version": "2.0.0",
-  "minAppVersion": "1.4.5",
+  "version": "2.0.2",
+  "minAppVersion": "1.11.4",
   "description": "Embeds Reasonix (DeepSeek) as an AI collaborator in your vault. Full agentic capabilities: file read/write, search, bash commands, and multi-step workflows.",
   "author": "Reasonian",
   "authorUrl": "https://github.com/Reject-Reality",

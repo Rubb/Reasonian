@@ -1,5 +1,5 @@
 import * as path from "path";
-import { Notice, Setting } from "obsidian";
+import { Notice, SecretComponent, Setting } from "obsidian";
 
 import type { McpServerManager } from "../../../core/mcp/McpServerManager";
 import type {
@@ -24,6 +24,7 @@ import {
 	getReasonixProviderSettings,
 	updateReasonixProviderSettings,
 } from "../settings";
+import { readApiKey } from "../../../app/settings/SecretMigration";
 
 export class ReasonixSettingsTabRenderer
 	implements ProviderSettingsTabRenderer
@@ -93,24 +94,27 @@ export class ReasonixSettingsTabRenderer
 		new Setting(runtimeSection)
 			.setName("Reasonix Runtime")
 			.setDesc(
-				settings.apiKey
+				settings.apiKey || settings.apiKeySecretId
 					? `Ready to start sessions. Default model: ${settings.model}.`
 					: "Setup required. Add a DeepSeek API key to enable Reasonix chat.",
 			);
 
 		new Setting(runtimeSection)
 			.setName("API Key")
-			.setDesc("DeepSeek API key used by Reasonix chat and auxiliary services.")
-			.addText((text) => {
-				text
-					.setPlaceholder("sk-...")
-					.setValue(settings.apiKey)
-					.onChange(async (value) => {
-						await saveSettings({ apiKey: value.trim() });
+			.setDesc(
+				"Select or create the Obsidian secret used by Reasonix chat and auxiliary services.",
+			)
+			.addComponent((containerEl) =>
+				new SecretComponent(context.plugin.app, containerEl)
+					.setValue(settings.apiKeySecretId)
+					.onChange(async (secretId) => {
+						await saveSettings({
+							apiKeySecretId: secretId,
+							apiKey: "",
+						});
 						await reloadReasonixSettings();
-					});
-				text.inputEl.type = "password";
-			});
+					}),
+			);
 
 		new Setting(runtimeSection)
 			.setName("Model")
@@ -182,35 +186,29 @@ export class ReasonixSettingsTabRenderer
 						return;
 					}
 
-					const filePath = getReasonixTomlFilePath(vaultPath);
+					const filePath = getReasonixTomlFilePath();
 					const adapter = context.plugin.app.vault.adapter;
-					if (!adapter) {
-						new Notice("Vault adapter not available.");
-						return;
-					}
+					try {
+						if (await adapter.exists(filePath)) {
+							new Notice(
+								`reasonix.toml already exists at ${filePath}. Delete it first to regenerate.`,
+								6000,
+							);
+							return;
+						}
 
-					const exists = await adapter.exists(filePath).catch(() => false);
-					if (exists) {
-						new Notice(
-							`reasonix.toml already exists at ${filePath}. Delete it first to regenerate.`,
-							6000,
-						);
-						return;
-					}
+						const dirPath = getReasonixTomlPath();
+						if (!(await adapter.exists(dirPath))) {
+							await adapter.mkdir(dirPath);
+						}
 
-					const dirPath = getReasonixTomlPath(vaultPath);
-					const dirExists = await adapter.exists(dirPath).catch(() => false);
-					if (!dirExists) {
-						await adapter.mkdir(dirPath).catch(() => {
-							new Notice(`Failed to create directory ${dirPath}`);
-						});
+						const content = generateReasonixTomlContent(vaultPath);
+						await adapter.write(filePath, content);
+						new Notice(`Generated reasonix.toml at ${filePath}`, 6000);
+					} catch (error) {
+						const message = error instanceof Error ? error.message : String(error);
+						new Notice(`Failed to generate ${filePath}: ${message}`, 8000);
 					}
-
-					const content = generateReasonixTomlContent(vaultPath);
-					await adapter.write(filePath, content).catch(() => {
-						new Notice(`Failed to write ${filePath}`);
-					});
-					new Notice(`Generated reasonix.toml at ${filePath}`, 6000);
 				});
 			});
 
@@ -221,7 +219,8 @@ export class ReasonixSettingsTabRenderer
 			const latestSettings = getReasonixProviderSettings(
 				context.plugin.settings as unknown as Record<string, unknown>,
 			);
-			if (!latestSettings.apiKey.trim()) {
+			const apiKey = readApiKey(context.plugin);
+			if (!apiKey) {
 				new Notice(
 					"Add an API key before running the Reasonix connectivity check.",
 				);
@@ -235,7 +234,7 @@ export class ReasonixSettingsTabRenderer
 			triggerEl.setText(runningLabel);
 
 			try {
-				const reply = await testAcpConnectivity(latestSettings.apiKey);
+				const reply = await testAcpConnectivity(apiKey);
 				const successMessage =
 					mode === "api"
 						? `Reasonix API check passed. ${reply}`

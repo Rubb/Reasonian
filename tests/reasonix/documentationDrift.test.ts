@@ -108,8 +108,8 @@ describe("Documentation drift guards", () => {
 	});
 
 	describe("Settings field count consistency", () => {
-		it("DEFAULT_REASONIX_PROVIDER_SETTINGS has 15 fields", () => {
-			expect(Object.keys(DEFAULT_REASONIX_PROVIDER_SETTINGS)).toHaveLength(15);
+		it("DEFAULT_REASONIX_PROVIDER_SETTINGS has 16 fields", () => {
+			expect(Object.keys(DEFAULT_REASONIX_PROVIDER_SETTINGS)).toHaveLength(16);
 		});
 	});
 });

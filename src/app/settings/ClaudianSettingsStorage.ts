@@ -12,6 +12,7 @@ import {
   resolveEnvironmentSnippetScope,
 } from '../../core/providers/providerEnvironment';
 import type { VaultFileAdapter } from '../../core/storage/VaultFileAdapter';
+import type { Plugin } from 'obsidian';
 import type {
   ClaudianSettings,
   EnvironmentScope,
@@ -176,16 +177,37 @@ function mergeLegacyClaudeHiddenCommands(
 }
 
 export class ClaudianSettingsStorage {
-  constructor(private adapter: VaultFileAdapter) {}
+  constructor(
+    private adapter: VaultFileAdapter,
+    private plugin: Plugin,
+  ) {}
 
   async load(): Promise<StoredClaudianSettings> {
-    const settingsPath = await this.getLoadPath();
-    if (!settingsPath) {
+    const pluginData = await this.loadPluginData();
+    const pluginSettings = pluginData.claudianSettings;
+
+    let stored: Record<string, unknown> | null = null;
+    let loadedFromLegacyVaultFile = false;
+
+    if (
+      pluginSettings
+      && typeof pluginSettings === 'object'
+      && !Array.isArray(pluginSettings)
+    ) {
+      stored = pluginSettings as Record<string, unknown>;
+    } else {
+      const settingsPath = await this.getLoadPath();
+      if (settingsPath) {
+        const content = await this.adapter.read(settingsPath);
+        stored = JSON.parse(content) as Record<string, unknown>;
+        loadedFromLegacyVaultFile = true;
+      }
+    }
+
+    if (!stored) {
       return this.getDefaults();
     }
 
-    const content = await this.adapter.read(settingsPath);
-    const stored = JSON.parse(content) as Record<string, unknown>;
     const hiddenProviderCommands = mergeLegacyClaudeHiddenCommands(
       normalizeHiddenProviderCommands(stored.hiddenProviderCommands),
       stored.hiddenSlashCommands,
@@ -220,7 +242,7 @@ export class ClaudianSettingsStorage {
     );
 
     if (
-      settingsPath !== CLAUDIAN_SETTINGS_PATH
+      loadedFromLegacyVaultFile
       || (
       hasLegacyTopLevelProviderFields(stored)
       || 'show1MModel' in stored
@@ -235,22 +257,32 @@ export class ClaudianSettingsStorage {
       )
     ) {
       await this.save(merged);
+    } else {
+      await this.deleteLegacyFilesIfPresent();
     }
 
     return merged;
   }
 
   async save(settings: StoredClaudianSettings): Promise<void> {
-    const content = JSON.stringify(
-      stripLegacyFields(settings as unknown as Record<string, unknown>),
-      null,
-      2,
+    const data = await this.loadPluginData();
+    data.claudianSettings = stripLegacyFields(
+      settings as unknown as Record<string, unknown>,
     );
-    await this.adapter.write(CLAUDIAN_SETTINGS_PATH, content);
-    await this.deleteLegacyFileIfPresent();
+    await this.plugin.saveData(data);
+    await this.deleteLegacyFilesIfPresent();
   }
 
   async exists(): Promise<boolean> {
+    const data = await this.loadPluginData();
+    if (
+      data.claudianSettings
+      && typeof data.claudianSettings === 'object'
+      && !Array.isArray(data.claudianSettings)
+    ) {
+      return true;
+    }
+
     if (await this.adapter.exists(CLAUDIAN_SETTINGS_PATH)) {
       return true;
     }
@@ -290,6 +322,13 @@ export class ClaudianSettingsStorage {
     return DEFAULT_CLAUDIAN_SETTINGS;
   }
 
+  private async loadPluginData(): Promise<Record<string, unknown>> {
+    const data = await this.plugin.loadData();
+    return data && typeof data === 'object' && !Array.isArray(data)
+      ? { ...(data as Record<string, unknown>) }
+      : {};
+  }
+
   private async getLoadPath(): Promise<string | null> {
     if (await this.adapter.exists(CLAUDIAN_SETTINGS_PATH)) {
       return CLAUDIAN_SETTINGS_PATH;
@@ -302,7 +341,10 @@ export class ClaudianSettingsStorage {
     return null;
   }
 
-  private async deleteLegacyFileIfPresent(): Promise<void> {
+  private async deleteLegacyFilesIfPresent(): Promise<void> {
+    if (await this.adapter.exists(CLAUDIAN_SETTINGS_PATH)) {
+      await this.adapter.delete(CLAUDIAN_SETTINGS_PATH);
+    }
     if (await this.adapter.exists(LEGACY_CLAUDIAN_SETTINGS_PATH)) {
       await this.adapter.delete(LEGACY_CLAUDIAN_SETTINGS_PATH);
     }

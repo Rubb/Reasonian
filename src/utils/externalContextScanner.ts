@@ -1,8 +1,9 @@
 /**
- * Claudian - External Context Scanner
+ * Claudian — External Context Scanner
  *
  * Scans configured external context paths for files to include in @-mention dropdown.
- * Features: recursive scanning, caching, and error handling.
+ * Features: asynchronous bounded recursive scanning, caching, and error handling.
+ * Uses async Node fs.promises for all filesystem operations.
  */
 
 import * as fs from 'fs';
@@ -49,11 +50,16 @@ const SKIP_DIRECTORIES = new Set([
 class ExternalContextScanner {
   private cache = new Map<string, ScanCache>();
 
-  scanPaths(externalContextPaths: string[]): ExternalContextFile[] {
+  async scanPaths(
+    externalContextPaths: string[],
+    signal?: AbortSignal,
+  ): Promise<ExternalContextFile[]> {
     const allFiles: ExternalContextFile[] = [];
     const now = Date.now();
 
     for (const contextPath of externalContextPaths) {
+      if (signal?.aborted) break;
+
       const expandedPath = normalizePathForFilesystem(contextPath);
 
       const cached = this.cache.get(expandedPath);
@@ -62,7 +68,7 @@ class ExternalContextScanner {
         continue;
       }
 
-      const files = this.scanDirectory(expandedPath, expandedPath, 0);
+      const files = await this.scanDirectory(expandedPath, expandedPath, 0, signal);
       this.cache.set(expandedPath, { files, timestamp: now });
       allFiles.push(...files);
     }
@@ -70,24 +76,31 @@ class ExternalContextScanner {
     return allFiles;
   }
 
-  private scanDirectory(
+  private async scanDirectory(
     dir: string,
     contextRoot: string,
-    depth: number
-  ): ExternalContextFile[] {
+    depth: number,
+    signal?: AbortSignal,
+  ): Promise<ExternalContextFile[]> {
     if (depth > MAX_DEPTH) return [];
+    if (signal?.aborted) return [];
 
     const files: ExternalContextFile[] = [];
 
     try {
-      if (!fs.existsSync(dir)) return [];
+      let stat: fs.Stats;
+      try {
+        stat = await fs.promises.stat(dir);
+      } catch {
+        return [];
+      }
 
-      const stat = fs.statSync(dir);
       if (!stat.isDirectory()) return [];
 
-      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      const entries = await fs.promises.readdir(dir, { withFileTypes: true });
 
       for (const entry of entries) {
+        if (signal?.aborted) break;
         if (entry.name.startsWith('.')) continue;
         if (SKIP_DIRECTORIES.has(entry.name)) continue;
         // Symlinks can cause infinite recursion and directory escape
@@ -96,11 +109,11 @@ class ExternalContextScanner {
         const fullPath = path.join(dir, entry.name);
 
         if (entry.isDirectory()) {
-          const subFiles = this.scanDirectory(fullPath, contextRoot, depth + 1);
+          const subFiles = await this.scanDirectory(fullPath, contextRoot, depth + 1, signal);
           files.push(...subFiles);
         } else if (entry.isFile()) {
           try {
-            const fileStat = fs.statSync(fullPath);
+            const fileStat = await fs.promises.stat(fullPath);
             files.push({
               path: fullPath,
               name: entry.name,

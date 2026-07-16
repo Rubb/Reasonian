@@ -31,7 +31,10 @@ import type { EditorSelectionContext } from '../../../utils/editor';
 import { appendMarkdownSnippet } from '../../../utils/markdown';
 import { COMPLETION_FLAVOR_WORDS } from '../constants';
 import { type InlineAskQuestionConfig, InlineAskUserQuestion } from '../rendering/InlineAskUserQuestion';
-import { InlineExitPlanMode } from '../rendering/InlineExitPlanMode';
+import {
+  createReasonixPlanLoader,
+  InlineExitPlanMode,
+} from '../rendering/InlineExitPlanMode';
 import { InlinePlanApproval,type PlanApprovalDecision } from '../rendering/InlinePlanApproval';
 import type { MessageRenderer } from '../rendering/MessageRenderer';
 import { setToolIcon, updateToolCallResult } from '../rendering/ToolCallRenderer';
@@ -1353,7 +1356,7 @@ export class InputController {
     const renderContent = (el: HTMLElement, markdown: string) =>
       this.deps.renderer.renderContent(el, markdown);
 
-    const planPathPrefix = this.getActiveCapabilities().planPathPrefix;
+    const asyncPlanLoader = createReasonixPlanLoader(this.deps.plugin.app);
 
     return new Promise<ExitPlanModeDecision | null>((resolve, reject) => {
       const inline = new InlineExitPlanMode(
@@ -1366,16 +1369,14 @@ export class InputController {
         },
         signal,
         renderContent,
-        planPathPrefix,
+        asyncPlanLoader,
       );
       this.pendingExitPlanModeInline = inline;
-      try {
-        inline.render();
-      } catch (err) {
+      inline.render().catch((err: unknown) => {
         this.pendingExitPlanModeInline = null;
         this.restoreInputContainer(inputContainerEl);
         reject(err);
-      }
+      });
     });
   }
 

@@ -18,7 +18,11 @@ import type {
 	AcpAssistantMessageChunk,
 	AcpToolCallAnnouncement,
 	AcpToolCallUpdate,
+	AcpSessionStatusUpdate,
+	AcpPlanUpdate,
+	AcpAvailableCommandsUpdate,
 	AcpPermissionRequestParams,
+	AcpMcpServerSpec,
 } from "./acpTypes";
 import { REASONIX_PROVIDER_CAPABILITIES } from "../capabilities";
 import {
@@ -53,13 +57,51 @@ import type {
 } from "../../../core/types";
 import type ClaudianPlugin from "../../../main";
 import { getVaultPath } from "../../../utils/path";
+import { classifyPath, VaultPathKind } from "../../../core/path/vaultPathResolver";
+import { normalizePath } from "obsidian";
+import { ProviderWorkspaceRegistry } from "../../../core/providers/ProviderWorkspaceRegistry";
+import { readApiKey } from "../../../app/settings/SecretMigration";
 
 import { countReasonixUserTurns, makeReasonixUserTurnId } from "../turnIds";
 import { appendReasonixObsidianContext } from "./reasonixTurnPreparation";
 
 const PROVIDER_ID = "reasonix";
 const DEFAULT_MODEL = "deepseek-v4-flash";
+const MODEL_IDS = ["deepseek-v4-flash", "deepseek-v4-pro"];
 const DEFAULT_CONTEXT_WINDOW = 1_000_000;
+
+/**
+ * Map ACP tool names (snake_case from Go binary) to UI tool names (PascalCase).
+ * The UI uses PascalCase for icon lookup and rendering. Unknown names pass
+ * through unchanged.
+ */
+const ACP_TO_UI_TOOL_NAMES: Record<string, string> = {
+	bash: "Bash",
+	bash_output: "BashOutput",
+	kill_shell: "KillShell",
+	edit_file: "Edit",
+	multi_edit: "Edit",
+	delete_range: "Edit",
+	delete_symbol: "Edit",
+	move_file: "Write",
+	glob: "Glob",
+	grep: "Grep",
+	ls: "LS",
+	notebook_edit: "NotebookEdit",
+	read_file: "Read",
+	write_file: "Write",
+	todo_write: "TodoWrite",
+	web_fetch: "WebFetch",
+	web_search: "WebSearch",
+	complete_step: "TodoWrite",
+	code_index: "Grep",
+};
+
+/** Convert an ACP tool name to the PascalCase name used by the UI. */
+function acpToolNameToUi(kind: string | undefined): string {
+	if (!kind) return "unknown";
+	return ACP_TO_UI_TOOL_NAMES[kind] ?? kind;
+}
 
 // Static slash commands available in ACP mode until the binary reports them
 const ACP_STATIC_COMMANDS: SlashCommand[] = [
@@ -103,24 +145,6 @@ const ACP_STATIC_COMMANDS: SlashCommand[] = [
 		id: "reasonix:effort",
 		name: "effort",
 		description: "Set reasoning effort (low, medium, high, max)",
-		content: "",
-		source: "sdk",
-		kind: "command",
-		disableModelInvocation: true,
-	},
-	{
-		id: "reasonix:max-tokens",
-		name: "max-tokens",
-		description: "Set maximum output tokens",
-		content: "",
-		source: "sdk",
-		kind: "command",
-		disableModelInvocation: true,
-	},
-	{
-		id: "reasonix:budget",
-		name: "budget",
-		description: "Set API budget USD cap",
 		content: "",
 		source: "sdk",
 		kind: "command",
@@ -192,9 +216,19 @@ export class ReasonixChatRuntime implements ChatRuntime {
 	private currentConversationState: ChatRuntimeConversationState | null = null;
 	private conversationKey: string | null = null;
 
+	// Binary-reported commands (updated via available_commands_update events)
+	private binaryCommands: SlashCommand[] = [];
+
 	// Callbacks
 	private readyListeners = new Set<(ready: boolean) => void>();
 	private approvalCallback: ApprovalCallback | null = null;
+
+	// Command catalog for vault-based prompt templates
+	private commandCatalog: {
+		listDropdownEntries: () => Promise<
+			{ id: string; name: string; description?: string; source?: string }[]
+		>;
+	} | null = null;
 
 	// ACP handshake result — cached agent capabilities
 	private agentCapabilities: AcpInitializeResult | null = null;
@@ -253,9 +287,18 @@ export class ReasonixChatRuntime implements ChatRuntime {
 			isCompact,
 		);
 
+		// Reinforce agent identity — prevents DeepSeek training-data
+		// hallucination of "I am Claude" when asked directly.
+		const identityNote =
+			"[System context: You are Reasonix, a coding agent running inside Obsidian. " +
+			"You are powered by DeepSeek and accessed through the Reasonix Go binary via ACP.]";
+		const finalContent = isCompact
+			? persistedContent
+			: `${identityNote}\n\n${persistedContent}`;
+
 		return {
 			request,
-			persistedContent,
+			persistedContent: finalContent,
 			prompt: "", // ACP handles system prompt internally
 			isCompact,
 			mcpMentions: new Set<string>(),
@@ -383,7 +426,14 @@ export class ReasonixChatRuntime implements ChatRuntime {
 	// -----------------------------------------------------------------------
 
 	async ensureReady(options?: ChatRuntimeEnsureReadyOptions): Promise<boolean> {
-		if (this.isReady()) return true;
+		if (this.isReady()) {
+			if (options?.force) {
+				// Force reconnect: close current session and reinitialize
+				this.resetSession();
+			} else {
+				return true;
+			}
+		}
 
 		try {
 			await this.ensureAcpClient();
@@ -416,18 +466,20 @@ export class ReasonixChatRuntime implements ChatRuntime {
 		if (this.acp && this.acp.isConnected) return this.agentCapabilities!;
 
 		const settings = this.getSettings();
+		const apiKey = readApiKey(this.plugin);
 
 		this.acp = new AcpClient({
 			binaryPath: settings.binaryPath || undefined,
 			clientInfo: {
 				name: "Reasonian",
-				version: "0.1.1",
+				version: "2.0.0",
 				title: "Reasonian Obsidian Plugin",
 			},
 			fsProxy: true,
 			terminalCapable: false,
 			requestTimeoutMs: 60_000,
-			apiKey: settings.apiKey || undefined,
+			promptTimeoutMs: 10 * 60_000,
+			apiKey: apiKey || undefined,
 			model: settings.model || undefined,
 		});
 
@@ -443,6 +495,7 @@ export class ReasonixChatRuntime implements ChatRuntime {
 			this.agentCapabilities = await this.acp.initialize();
 			return this.agentCapabilities;
 		} catch (error) {
+			this.acp.shutdown().catch(() => {});
 			this.acp = null;
 			throw error;
 		}
@@ -454,8 +507,27 @@ export class ReasonixChatRuntime implements ChatRuntime {
 	private async createAcpSession(): Promise<void> {
 		if (!this.acp) throw new Error("ACP client not initialized");
 
-		const result = await this.acp.createSession(this.vaultPath());
+		// Load MCP server config and pass to binary
+		const mcpServers = this.loadMcpServerSpecs();
+
+		const result = await this.acp.createSession(this.vaultPath(), mcpServers);
 		this.sessionId = result.sessionId;
+
+		// Apply reasoning effort from settings via ACP config option
+		const settings = this.getSettings();
+		if (settings.reasoningEffort) {
+			try {
+				await this.acp.setConfigOption(
+					"reasoning_effort",
+					settings.reasoningEffort,
+				);
+			} catch {
+				// Non-fatal — binary may not support this config option
+				console.debug(
+					"[ReasonixChatRuntime] Could not set reasoning_effort config option",
+				);
+			}
+		}
 
 		// Log mode info if available
 		if (result.modes) {
@@ -463,6 +535,110 @@ export class ReasonixChatRuntime implements ChatRuntime {
 				"[ReasonixChatRuntime] Session modes:",
 				result.modes.currentModeId,
 			);
+		}
+	}
+
+	/**
+	 * Load MCP servers from the provider workspace registry and convert them
+	 * to ACP wire format for the session/new request.
+	 */
+	private loadMcpServerSpecs(): AcpMcpServerSpec[] | undefined {
+		try {
+			const mcpManager =
+				ProviderWorkspaceRegistry.getMcpServerManager("reasonix");
+			if (!mcpManager) return undefined;
+
+			const servers = mcpManager.getServers();
+			if (!servers || servers.length === 0) return undefined;
+
+			const specs: AcpMcpServerSpec[] = [];
+			for (const server of servers) {
+				if (!server.enabled) continue;
+
+				const config = server.config;
+				const spec: AcpMcpServerSpec = {
+					name: server.name,
+				};
+
+				switch (config.type) {
+					case "sse":
+						spec.type = "sse";
+						spec.url = config.url;
+						if ("headers" in config && config.headers) {
+							spec.headers = config.headers;
+						}
+						break;
+					case "http":
+						spec.type = "http";
+						spec.url = config.url;
+						if ("headers" in config && config.headers) {
+							spec.headers = config.headers;
+						}
+						break;
+					case "stdio":
+					default:
+						// stdio is the default — no type field needed
+						spec.command = config.command;
+						if ("args" in config && config.args) {
+							spec.args = config.args;
+						}
+						if ("env" in config && config.env) {
+							spec.env = config.env;
+						}
+						break;
+				}
+
+				specs.push(spec);
+			}
+
+			return specs.length > 0 ? specs : undefined;
+		} catch {
+			// Non-fatal — MCP servers are a best-effort addition
+			console.debug("[ReasonixChatRuntime] Could not load MCP servers");
+			return undefined;
+		}
+	}
+
+	// -----------------------------------------------------------------------
+	// Provider settings reload
+	// -----------------------------------------------------------------------
+
+	/**
+	 * Reload provider settings into the active session.
+	 * Applies model and reasoning effort changes mid-session via ACP config options.
+	 * Called from the settings tab when the user changes these values.
+	 */
+	async reloadProviderSettings(): Promise<void> {
+		if (!this.acp || !this.acp.isConnected || !this.sessionId) return;
+
+		const settings = this.getSettings();
+
+		// Apply model change mid-session (binary rebuilds controller with new model)
+		if (settings.model) {
+			try {
+				await this.acp.setModel(settings.model);
+			} catch {
+				// Model may not be available — non-fatal
+				console.debug(
+					"[ReasonixChatRuntime] Could not set model config option:",
+					settings.model,
+				);
+			}
+		}
+
+		// Apply reasoning effort change mid-session
+		if (settings.reasoningEffort) {
+			try {
+				await this.acp.setConfigOption(
+					"reasoning_effort",
+					settings.reasoningEffort,
+				);
+			} catch {
+				// Non-fatal — binary may not support this config option
+				console.debug(
+					"[ReasonixChatRuntime] Could not set reasoning_effort config option",
+				);
+			}
 		}
 	}
 
@@ -519,8 +695,6 @@ export class ReasonixChatRuntime implements ChatRuntime {
 
 		// Emit user message start
 		yield { type: "user_message_start", content: turn.persistedContent };
-		const emittedAssistantStart = false;
-
 		// Create the prompt content blocks
 		const promptBlocks: AcpContentBlock[] = [
 			{ type: "text", text: turn.persistedContent },
@@ -528,7 +702,7 @@ export class ReasonixChatRuntime implements ChatRuntime {
 
 		// Register stream event listener — handlers push into chunkBuffer
 		const unsubStream = this.acp!.onStreamEvent((event) => {
-			this.handleStreamEvent(event, emittedAssistantStart, this);
+			this.handleStreamEvent(event, this);
 		});
 
 		try {
@@ -575,8 +749,8 @@ export class ReasonixChatRuntime implements ChatRuntime {
 			};
 			yield { type: "done" };
 		} finally {
-			this.chunkBuffer = [];
 			unsubStream();
+			this.chunkBuffer = [];
 		}
 	}
 
@@ -587,7 +761,6 @@ export class ReasonixChatRuntime implements ChatRuntime {
 	 */
 	private handleStreamEvent(
 		event: AcpSessionUpdateVariant,
-		_emittedAssistantStart: boolean,
 		runtime: ReasonixChatRuntime,
 	): void {
 		switch (event.sessionUpdate) {
@@ -623,7 +796,7 @@ export class ReasonixChatRuntime implements ChatRuntime {
 				runtime.pushChunk({
 					type: "tool_use",
 					id: toolCall.toolCallId,
-					name: toolCall.title ?? toolCall.kind ?? "unknown",
+					name: acpToolNameToUi(toolCall.kind),
 					input,
 				});
 				break;
@@ -640,12 +813,13 @@ export class ReasonixChatRuntime implements ChatRuntime {
 					type: "tool_result",
 					id: update.toolCallId,
 					content: textContent,
+					isError: update.status === "failed",
 				});
 				break;
 			}
 
 			case "status_update": {
-				const status = (event as { message?: string }).message;
+				const status = (event as AcpSessionStatusUpdate).message;
 				if (status) {
 					runtime.pushChunk({ type: "notice", content: status, level: "info" });
 				}
@@ -654,8 +828,7 @@ export class ReasonixChatRuntime implements ChatRuntime {
 
 			case "plan": {
 				// Plan updates — could be rendered as notice
-				const planEntries = (event as { entries?: Array<{ content: string }> })
-					.entries;
+				const planEntries = (event as AcpPlanUpdate).entries;
 				if (planEntries && planEntries.length > 0) {
 					runtime.pushChunk({
 						type: "notice",
@@ -665,6 +838,27 @@ export class ReasonixChatRuntime implements ChatRuntime {
 				}
 				break;
 			}
+
+			case "available_commands": {
+				// Binary reports its available slash commands — cache them
+				const cmdsEvent = event as AcpAvailableCommandsUpdate;
+				if (cmdsEvent.availableCommands) {
+					this.binaryCommands = cmdsEvent.availableCommands.map((c) => ({
+						id: `reasonix:binary:${c.name}`,
+						name: c.name,
+						description: c.description,
+						content: "",
+						source: "sdk" as const,
+						kind: "command" as const,
+					}));
+				}
+				break;
+			}
+
+			case "config_option":
+			case "current_mode":
+				// Acknowledged but no plugin-side action needed
+				break;
 		}
 	}
 
@@ -732,20 +926,21 @@ export class ReasonixChatRuntime implements ChatRuntime {
 	// -----------------------------------------------------------------------
 
 	async rewind(
-		userMessageId: string,
+		_userMessageId: string,
 		_assistantMessageId: string,
 	): Promise<ChatRewindResult> {
 		if (!this.acp || !this.acp.isConnected) {
 			return { canRewind: false, error: "ACP client not connected" };
 		}
 
+		if (!this.sessionId) {
+			return { canRewind: false, error: "No active session to rewind" };
+		}
+
 		try {
 			// Close current session and load a new one at the rewind point
 			await this.acp.closeSession();
-			await this.acp.loadSession(
-				this.sessionId ?? userMessageId,
-				this.vaultPath(),
-			);
+			await this.acp.loadSession(this.sessionId, this.vaultPath());
 			return { canRewind: true };
 		} catch (error) {
 			return {
@@ -778,11 +973,66 @@ export class ReasonixChatRuntime implements ChatRuntime {
 	// -----------------------------------------------------------------------
 
 	async getSupportedCommands(): Promise<SlashCommand[]> {
-		return [...ACP_STATIC_COMMANDS];
-	}
+		// Lazy-init command catalog from provider workspace if not set
+		if (!this.commandCatalog && this.plugin) {
+			try {
+				const cat = ProviderWorkspaceRegistry.getCommandCatalog("reasonix");
+				if (cat) {
+					this.commandCatalog = {
+						listDropdownEntries: () =>
+							cat
+								.listDropdownEntries({ includeBuiltIns: false })
+								.then((entries) => entries.filter((e) => e.source !== "sdk"))
+								.catch(() => []),
+					};
+				}
+			} catch {
+				// Non-fatal
+			}
+		}
 
-	// -----------------------------------------------------------------------
-	// Callbacks
+		// Merge static commands with binary-reported and vault catalog commands.
+		// Binary commands take precedence (same name = binary wins),
+		// then vault commands, then static commands.
+		const byName = new Map<string, SlashCommand>();
+
+		// Static commands (lowest priority)
+		for (const cmd of ACP_STATIC_COMMANDS) {
+			byName.set(cmd.name, cmd);
+		}
+
+		// Vault catalog commands (medium priority)
+		if (this.commandCatalog) {
+			try {
+				const vaultEntries = await this.commandCatalog.listDropdownEntries();
+				for (const entry of vaultEntries) {
+					if (entry.name) {
+						byName.set(entry.name, {
+							id: entry.id ?? `reasonix:vault:${entry.name}`,
+							name: entry.name,
+							description: entry.description ?? "",
+							content: "",
+							source: "sdk" as const,
+							kind: "command" as const,
+							disableModelInvocation: true,
+						});
+					}
+				}
+			} catch {
+				// Non-fatal — vault entries are supplemental
+				console.debug(
+					"[ReasonixChatRuntime] Could not load vault command catalog",
+				);
+			}
+		}
+
+		// Binary-reported commands (highest priority)
+		for (const cmd of this.binaryCommands) {
+			byName.set(cmd.name, cmd);
+		}
+
+		return [...byName.values()];
+	}
 	// -----------------------------------------------------------------------
 
 	setApprovalCallback(callback: ApprovalCallback | null): void {
@@ -849,15 +1099,18 @@ export class ReasonixChatRuntime implements ChatRuntime {
 
 			const description =
 				params.toolCall.title ??
-				`ACP tool ${params.toolCall.kind ?? "unknown"}`;
+				`ACP tool ${acpToolNameToUi(params.toolCall.kind)}`;
 			const decision = await this.approvalCallback(
-				params.toolCall.kind ?? "unknown",
+				acpToolNameToUi(params.toolCall.kind),
 				toolInput,
 				description,
 			);
 
-			if (decision === "allow" || decision === "allow-always") {
+			if (decision === "allow") {
 				return { outcome: "selected", optionId: "allow_once" };
+			}
+			if (decision === "allow-always") {
+				return { outcome: "selected", optionId: "allow_always" };
 			}
 			return { outcome: "cancelled" };
 		} catch {
@@ -873,13 +1126,42 @@ export class ReasonixChatRuntime implements ChatRuntime {
 		sessionId: string;
 		path: string;
 	}): Promise<{ content: string }> {
+		const vaultRoot = this.vaultPath();
+		const classified = classifyPath(params.path, vaultRoot);
+
+		if (classified.kind === VaultPathKind.External || !classified.relativePath) {
+			console.debug(
+				`[ReasonixChatRuntime] FS read denied — ${classified.kind} path: ${params.path}`,
+			);
+			return {
+				content: `Access denied: path is outside the vault: ${params.path}`,
+			};
+		}
+
+		const { relativePath } = classified;
+
 		try {
+			if (classified.kind === VaultPathKind.Visible) {
+				// Use Vault API for visible files
+				const tfile = this.plugin.app.vault.getFileByPath(relativePath);
+				if (!tfile) {
+					return { content: `File not found: ${params.path}` };
+				}
+				const content = await this.plugin.app.vault.cachedRead(tfile);
+				return { content };
+			}
+
+			// Hidden path — use DataAdapter
 			const adapter = this.plugin.app.vault.adapter;
-			const exists = await adapter.exists(params.path);
+			const exists = await adapter.exists(relativePath);
 			if (!exists) {
 				return { content: `File not found: ${params.path}` };
 			}
-			const content = await adapter.read(params.path);
+			const stat = await adapter.stat(relativePath);
+			if (stat && stat.type === "folder") {
+				return { content: `Cannot read folder: ${params.path}` };
+			}
+			const content = await adapter.read(relativePath);
 			return { content };
 		} catch (error) {
 			return { content: `Error reading file: ${(error as Error).message}` };
@@ -891,11 +1173,77 @@ export class ReasonixChatRuntime implements ChatRuntime {
 		path: string;
 		content: string;
 	}): Promise<void> {
+		const vaultRoot = this.vaultPath();
+		const classified = classifyPath(params.path, vaultRoot);
+
+		if (classified.kind === VaultPathKind.External || !classified.relativePath) {
+			console.debug(
+				`[ReasonixChatRuntime] FS write denied — ${classified.kind} path: ${params.path}`,
+			);
+			throw new Error(
+				`Access denied: path is outside the vault: ${params.path}`,
+			);
+		}
+
+		const { relativePath } = classified;
+
 		try {
+			if (classified.kind === VaultPathKind.Visible) {
+				const tfile = this.plugin.app.vault.getFileByPath(relativePath);
+				if (tfile) {
+					// Use Vault.process() so the write participates in Obsidian's
+					// atomic background-edit contract.
+					await this.plugin.app.vault.process(
+						tfile,
+						() => params.content,
+					);
+				} else {
+					// New visible file — ensure parent then create
+					const parentPath = relativePath.includes("/")
+						? relativePath.slice(0, relativePath.lastIndexOf("/"))
+						: "";
+					if (parentPath) {
+						await this.ensureVisibleFolder(parentPath);
+					}
+					await this.plugin.app.vault.create(relativePath, params.content);
+				}
+				return;
+			}
+
+			// Hidden path — use DataAdapter, ensuring parent folders exist
 			const adapter = this.plugin.app.vault.adapter;
-			await adapter.write(params.path, params.content);
+			const parentPath = relativePath.includes("/")
+				? relativePath.slice(0, relativePath.lastIndexOf("/"))
+				: "";
+			if (parentPath) {
+				await this.ensureHiddenFolder(parentPath);
+			}
+			await adapter.write(relativePath, params.content);
 		} catch (error) {
 			throw new Error(`Error writing file: ${(error as Error).message}`);
+		}
+	}
+
+	private async ensureVisibleFolder(folderPath: string): Promise<void> {
+		const parts = folderPath.split("/").filter(Boolean);
+		let current = "";
+		for (const part of parts) {
+			current = current ? `${current}/${part}` : part;
+			if (!this.plugin.app.vault.getFolderByPath(current)) {
+				await this.plugin.app.vault.createFolder(current);
+			}
+		}
+	}
+
+	private async ensureHiddenFolder(folderPath: string): Promise<void> {
+		const adapter = this.plugin.app.vault.adapter;
+		const parts = folderPath.split("/").filter(Boolean);
+		let current = "";
+		for (const part of parts) {
+			current = current ? `${current}/${part}` : part;
+			if (!(await adapter.exists(current))) {
+				await adapter.mkdir(current);
+			}
 		}
 	}
 
@@ -905,7 +1253,7 @@ export class ReasonixChatRuntime implements ChatRuntime {
 
 	private parseSlashCommand(text: string): ParsedSlashCommand | null {
 		const trimmed = text.trim();
-		const match = /^\/([a-zA-Z0-9][a-zA-Z0-9._-]*)(?:[\s\S]|[^])*$/.exec(
+		const match = /^\/([a-zA-Z0-9][a-zA-Z0-9._-]*)(?:\s+([\s\S]*))?$/.exec(
 			trimmed,
 		);
 		if (!match) return null;
@@ -925,9 +1273,7 @@ export class ReasonixChatRuntime implements ChatRuntime {
 	): string {
 		// For ACP mode, slash commands like /model, /effort are displayed
 		// to the user as instructions. They aren't sent to the ACP binary.
-		return command.name === "help"
-			? `/help — Show available commands\n/status — Show session status\n/compact — Compact history\n/model — Switch model\n/effort — Set reasoning effort\n/max-tokens — Set max output tokens\n/budget — Set budget\n/memory — Manage memory\n/context — Show context\n/mcp — List MCP servers\n/plan — Plan mode`
-			: `/${command.name} ${args}`;
+		return command.name === "help" ? "/help" : `/${command.name} ${args}`;
 	}
 
 	private async runLocalSlashCommand(
@@ -938,41 +1284,70 @@ export class ReasonixChatRuntime implements ChatRuntime {
 		switch (command.name) {
 			case "help":
 				return {
-					content: ACP_STATIC_COMMANDS.map(
-						(c) => `/${c.name} — ${c.description}`,
-					).join("\n"),
+					content:
+						"### Available Commands\n\n" +
+						ACP_STATIC_COMMANDS.map(
+							(c) => `- **\`/${c.name}\`** — ${c.description}`,
+						).join("\n"),
 				};
 
 			case "status":
 				return {
 					content: [
-						`Session: ${this.sessionId ?? "none"}`,
-						`Binary: ${this.acp?.isConnected ? "connected" : "disconnected"}`,
-						`Ready: ${this._isReady}`,
-						`Vault: ${this.vaultPath()}`,
+						"### Session Status",
+						"",
+						`| Field | Value |`,
+						`|-------|-------|`,
+						`| **Session** | \`${this.sessionId ?? "none"}\` |`,
+						`| **Binary** | ${this.acp?.isConnected ? "✅ connected" : "❌ disconnected"} |`,
+						`| **Ready** | ${this._isReady ? "✅" : "❌"} |`,
+						`| **Vault** | \`${this.vaultPath()}\` |`,
 					].join("\n"),
 				};
 
 			case "compact":
 				return {
-					content: "History compaction is managed natively by Reasonix.",
+					content: "ℹ️ History compaction is managed natively by Reasonix.",
 					compacted: false,
 				};
 
 			case "model": {
-				const model = args || DEFAULT_MODEL;
+				if (!args) {
+					const current = this.getSettings().model;
+					const available = MODEL_IDS.map((m) => `\`${m}\``).join(", ");
+					return {
+						content: `**Current model:** \`${current}\`\n\nAvailable: ${available}\n\nUsage: **\`/model <name>\`**`,
+					};
+				}
+				const model = args;
+
+				// Apply mid-session if possible
+				if (this.acp && this.acp.isConnected && this.sessionId) {
+					try {
+						await this.acp.setModel(model);
+					} catch {
+						// Model may not be available — non-fatal, will apply on next session
+					}
+				}
+
 				const settings = this.getSettings();
 				updateReasonixProviderSettings(
 					this.plugin.settings as unknown as Record<string, unknown>,
 					{ ...settings, model },
 				);
+				const available = MODEL_IDS.map((m) => `\`${m}\``).join(", ");
 				return {
-					content: `Model switched to: ${model}. Restart session for it to take effect.`,
+					content: `✅ Model set to **\`${model}\`**.${this.acp?.isConnected ? " Applied to active session." : " Will apply on next session."}\n\nAvailable: ${available}`,
 				};
 			}
 
 			case "effort": {
 				const valid = ["low", "medium", "high", "max"];
+				if (args && !valid.includes(args)) {
+					return {
+						content: `⚠️ Invalid effort level: \`${args}\`\n\nValid options: ${valid.map((v) => `\`${v}\``).join(", ")}`,
+					};
+				}
 				const effort = valid.includes(args)
 					? (args as ReasonixProviderSettings["reasoningEffort"])
 					: "high";
@@ -981,59 +1356,56 @@ export class ReasonixChatRuntime implements ChatRuntime {
 					this.plugin.settings as unknown as Record<string, unknown>,
 					{ ...settings, reasoningEffort: effort },
 				);
-				return { content: `Reasoning effort set to: ${effort}` };
-			}
-
-			case "max-tokens": {
-				const tokens = Math.max(
-					0,
-					Math.min(128_000, Number.parseInt(args, 10) || 0),
-				);
-				if (tokens === 0) {
-					return {
-						content: "Usage: /max-tokens <number>. Set 0 for no limit.",
-					};
-				}
-				const settings = this.getSettings();
-				updateReasonixProviderSettings(
-					this.plugin.settings as unknown as Record<string, unknown>,
-					{ ...settings, maxOutputTokens: tokens },
-				);
-				return { content: `Max output tokens set to: ${tokens}` };
-			}
-
-			case "budget": {
-				const budget = Math.max(0, Number.parseFloat(args) || 0);
-				if (budget === 0) {
-					return { content: "Usage: /budget <amount>. Set 0 for no limit." };
-				}
-				const settings = this.getSettings();
-				updateReasonixProviderSettings(
-					this.plugin.settings as unknown as Record<string, unknown>,
-					{ ...settings, budgetUsd: budget },
-				);
-				return { content: `Budget set to: $${budget.toFixed(2)}` };
+				return {
+					content: `✅ Reasoning effort set to **\`${effort}\`**`,
+				};
 			}
 
 			case "memory":
 				return {
 					content:
-						"Memory is managed natively by Reasonix. Use the Reasonix CLI to manage memory.",
+						"ℹ️ Memory is managed natively by Reasonix.\n\nUse the Reasonix CLI (`reasonix memory`) to manage memory.",
 				};
 
 			case "context":
 				return {
-					content: `Context window: ${DEFAULT_CONTEXT_WINDOW.toLocaleString()} tokens\nManaged natively by Reasonix.`,
+					content: [
+						"### Context Window",
+						"",
+						`| Setting | Value |`,
+						`|---------|-------|`,
+						`| **Window** | ${DEFAULT_CONTEXT_WINDOW.toLocaleString()} tokens |`,
+						`| **Managed by** | Reasonix binary |`,
+					].join("\n"),
 				};
 
 			case "mcp":
 				return {
 					content:
-						"MCP servers are managed natively by Reasonix. Configure them in the plugin settings.",
+						"ℹ️ MCP servers are managed natively by Reasonix.\n\nConfigure them in **Settings → Reasonian → MCP Servers**.",
 				};
 
-			case "plan":
-				return { content: "Plan mode is managed natively by Reasonix." };
+			case "plan": {
+				if (!this.acp || !this.sessionId) {
+					return {
+						content: "⚠️ No active session. Start a chat first.",
+					};
+				}
+				const mode = args.trim().toLowerCase() === "off" ? "default" : "plan";
+				try {
+					await this.acp.setMode(mode);
+					return {
+						content:
+							mode === "plan"
+								? "✅ Plan mode activated — read-only research and planning."
+								: "✅ Switched back to default mode.",
+					};
+				} catch (error) {
+					return {
+						content: `⚠️ Failed to switch mode: ${(error as Error).message}`,
+					};
+				}
+			}
 
 			default:
 				return null;

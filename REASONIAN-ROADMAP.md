@@ -1,5 +1,11 @@
 # Reasonian Roadmap
 
+> **Status (2026-07-09):** ACP migration complete. Plugin communicates with
+> Reasonix Go binary via ACP over stdio JSON-RPC. 10 of 11 integration fixes
+> code-complete. Test infrastructure: 23 files, 205 tests, 63% coverage.
+> Phase 4 documentation in progress. See `internal-docs/TODO-IMPLEMENTATION-BACKLOG.md`
+> for detailed status.
+
 ## 1. Product Positioning
 
 Reasonian is an Obsidian desktop plugin that hosts Reasonix inside the vault workflow.
@@ -64,11 +70,10 @@ This is an integration milestone, not a Claudian feature-parity milestone.
    - user-facing multi-provider complexity should be removed or hidden
 
 3. Reasonix settings
-   - API key
-   - base URL
-   - model
-   - reasoning effort
-   - minimal environment configuration where still needed
+   - API key (passed via DEEPSEEK_API_KEY env)
+   - model (passed via --model flag)
+   - reasoning effort (wired via session/set_config_option)
+   - remaining settings binary-controlled via reasonix.toml
 
 4. Basic chat flow
    - open sidebar chat
@@ -89,14 +94,14 @@ This is an integration milestone, not a Claudian feature-parity milestone.
    - show recovery notice for corrupted data
 
 7. Lightweight Obsidian-side helpers
-   - inline edit
-   - instruction refinement
-   - title generation
+   - inline edit (ACP stub — native Reasonix handles it)
+   - instruction refinement (ACP stub — pass-through)
+   - title generation (ACP stub — static "Chat with Reasonix")
 
 8. Release readiness
    - `npm run typecheck` passes
    - `npm run build` passes
-   - release assets include `main.js`, `styles.css`, `manifest.json`, and `grammars/`
+   - release assets include `main.js`, `styles.css`, `manifest.json`
    - clean-vault install works
 
 ### 4.2 Should Have

@@ -7,6 +7,7 @@
  */
 
 import path from "path";
+import { FileSystemAdapter } from "obsidian";
 import { isPathWithinVault, isPathWithinDirectory } from "../../src/utils/path";
 
 describe("isPathWithinVault", () => {
@@ -126,17 +127,37 @@ describe("isPathWithinDirectory", () => {
 
 import { ReasonixChatRuntime } from "../../src/providers/reasonix/runtime/ReasonixChatRuntime";
 
-/** Create a minimal mock plugin that satisfies `getVaultPath()` and adapter calls. */
+/** Create a minimal mock plugin that satisfies `getVaultPath()` and FS handler calls. */
 function makeMockPlugin(vaultPath: string) {
-	const adapter = {
-		basePath: vaultPath,
+	const adapter = Object.assign(new FileSystemAdapter(vaultPath), {
 		exists: jest.fn<Promise<boolean>, [string]>().mockResolvedValue(true),
 		read: jest.fn<Promise<string>, [string]>().mockResolvedValue("file content"),
 		write: jest.fn<Promise<void>, [string, string]>().mockResolvedValue(undefined),
+		mkdir: jest.fn<Promise<void>, [string]>().mockResolvedValue(undefined),
+		stat: jest.fn<Promise<unknown>, [string]>().mockResolvedValue({ type: "file", mtime: 1000, size: 10 }),
+	});
+	// Vault methods for visible file operations
+	const mockTFile = { path: "notes/daily.md", name: "daily.md" };
+	const vault = {
+		adapter,
+		getFileByPath: jest.fn<unknown, [string]>()
+			.mockImplementation((path: string) => {
+				// Return a TFile only for existing files
+				if (path === "notes/daily.md" || path === ".") {
+					return mockTFile;
+				}
+				return null;
+			}),
+		cachedRead: jest.fn<Promise<string>, [unknown]>().mockResolvedValue("file content"),
+		process: jest.fn<Promise<string>, [unknown, (content: string) => string]>()
+			.mockImplementation(async (_file, updater) => updater("old content")),
+		create: jest.fn<Promise<unknown>, [string, string]>().mockResolvedValue(mockTFile),
+		createFolder: jest.fn<Promise<unknown>, [string]>().mockResolvedValue(undefined),
+		getFolderByPath: jest.fn<unknown, [string]>().mockReturnValue(null),
 	};
 	return {
 		app: {
-			vault: { adapter },
+			vault,
 			fileManager: {},
 		},
 		settings: {},
@@ -163,13 +184,26 @@ describe("FS proxy handler security", () => {
 			? "C:\\Windows\\System32\\drivers\\etc\\hosts"
 			: "/etc/passwd";
 
-		it("allows reading files inside vault", async () => {
+		it("reads visible files via Vault API", async () => {
 			const result = await (runtime as any).handleFsReadRequest({
 				sessionId: "test",
 				path: "notes/daily.md",
 			});
 			expect(result.content).toBe("file content");
-			expect(mockPlugin.adapter.read).toHaveBeenCalledWith("notes/daily.md");
+			// Visible file: Vault API is used, not Adapter
+			expect(mockPlugin.app.vault.getFileByPath).toHaveBeenCalledWith("notes/daily.md");
+			expect(mockPlugin.app.vault.cachedRead).toHaveBeenCalled();
+			expect(mockPlugin.adapter.read).not.toHaveBeenCalled();
+		});
+
+		it("reads hidden files via DataAdapter", async () => {
+			const result = await (runtime as any).handleFsReadRequest({
+				sessionId: "test",
+				path: ".reasonix/config.toml",
+			});
+			expect(result.content).toBe("file content");
+			// Hidden file: Adapter API is used
+			expect(mockPlugin.adapter.read).toHaveBeenCalledWith(".reasonix/config.toml");
 		});
 
 		it("rejects paths outside vault", async () => {
@@ -206,16 +240,71 @@ describe("FS proxy handler security", () => {
 			? "C:\\Windows\\malware.exe"
 			: "/etc/crontab";
 
-		it("allows writing files inside vault", async () => {
+		it("writes visible files via Vault API (existing file uses process)", async () => {
+			await (runtime as any).handleFsWriteRequest({
+				sessionId: "test",
+				path: "notes/daily.md",
+				content: "# Updated Note",
+			});
+			expect(mockPlugin.app.vault.getFileByPath).toHaveBeenCalledWith("notes/daily.md");
+			expect(mockPlugin.app.vault.process).toHaveBeenCalledWith(
+				expect.anything(),
+				expect.any(Function),
+			);
+			expect(mockPlugin.adapter.write).not.toHaveBeenCalled();
+		});
+
+		it("writes visible new files via Vault.create()", async () => {
 			await (runtime as any).handleFsWriteRequest({
 				sessionId: "test",
 				path: "notes/new.md",
 				content: "# New Note",
 			});
+			// getFileByPath returns null for new file → should create
+			expect(mockPlugin.app.vault.create).toHaveBeenCalledWith("notes/new.md", "# New Note");
+			expect(mockPlugin.adapter.write).not.toHaveBeenCalled();
+		});
+
+		it("creates each missing visible parent folder", async () => {
+			await (runtime as any).handleFsWriteRequest({
+				sessionId: "test",
+				path: "projects/reasonian/notes/new.md",
+				content: "# New Note",
+			});
+
+			expect(mockPlugin.app.vault.createFolder.mock.calls).toEqual([
+				["projects"],
+				["projects/reasonian"],
+				["projects/reasonian/notes"],
+			]);
+		});
+
+		it("writes hidden files via DataAdapter", async () => {
+			await (runtime as any).handleFsWriteRequest({
+				sessionId: "test",
+				path: ".reasonix/settings.toml",
+				content: "key = value",
+			});
 			expect(mockPlugin.adapter.write).toHaveBeenCalledWith(
-				"notes/new.md",
-				"# New Note",
+				".reasonix/settings.toml",
+				"key = value",
 			);
+		});
+
+		it("creates each missing hidden parent folder", async () => {
+			mockPlugin.adapter.exists.mockResolvedValue(false);
+
+			await (runtime as any).handleFsWriteRequest({
+				sessionId: "test",
+				path: ".reasonix/plans/archive/plan.md",
+				content: "# Plan",
+			});
+
+			expect(mockPlugin.adapter.mkdir.mock.calls).toEqual([
+				[".reasonix"],
+				[".reasonix/plans"],
+				[".reasonix/plans/archive"],
+			]);
 		});
 
 		it("rejects paths outside vault", async () => {
@@ -250,5 +339,14 @@ describe("FS proxy handler security", () => {
 			).rejects.toThrow("Access denied");
 			expect(mockPlugin.adapter.write).not.toHaveBeenCalled();
 		});
+	});
+
+	it("reads visible non-existent file returns not found", async () => {
+		// getFileByPath returns null for unknown path
+		const result = await (runtime as any).handleFsReadRequest({
+			sessionId: "test",
+			path: "nonexistent/file.md",
+		});
+		expect(result.content).toContain("File not found");
 	});
 });

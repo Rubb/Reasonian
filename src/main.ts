@@ -16,7 +16,7 @@ import { ProviderWorkspaceRegistry } from './core/providers/ProviderWorkspaceReg
 import type { ProviderId } from './core/providers/types';
 import type { AppTabManagerState } from './core/providers/types';
 import { DEFAULT_CHAT_PROVIDER_ID } from './core/providers/types';
-import { HomeFileAdapter } from './core/storage/HomeFileAdapter';
+import { migrateApiKeyToSecretStorage } from './app/settings/SecretMigration';
 import type {
   ClaudianSettings,
   Conversation,
@@ -48,21 +48,7 @@ export default class ClaudianPlugin extends Plugin {
   async onload() {
     await this.loadSettings();
 
-    await ProviderWorkspaceRegistry.initializeAll({
-      plugin: this,
-      storage: this.storage,
-      vaultAdapter: this.storage.getAdapter(),
-      homeAdapter: new HomeFileAdapter(),
-    });
-
-    // Wire vault adapter to provider history services for message persistence
-    for (const providerId of ProviderRegistry.getRegisteredProviderIds()) {
-      const historyService = ProviderRegistry.getConversationHistoryService(providerId) as any;
-      if (historyService && typeof historyService.setVaultAdapter === 'function') {
-        historyService.setVaultAdapter(this.app.vault.adapter);
-      }
-    }
-
+    // Register view, commands, and UI elements synchronously in onload.
     this.registerView(
       VIEW_TYPE_REASONIAN,
       (leaf) => new ClaudianView(leaf, this)
@@ -80,6 +66,33 @@ export default class ClaudianPlugin extends Plugin {
       },
     });
 
+    // Defer non-essential startup I/O (provider init, migration, history wiring)
+    // until Obsidian's layout is fully ready.
+    this.app.workspace.onLayoutReady(async () => {
+      await ProviderWorkspaceRegistry.initializeAll({
+        plugin: this,
+        storage: this.storage,
+        vaultAdapter: this.storage.getAdapter(),
+      });
+
+      // Wire vault adapter to provider history services for message persistence
+      for (const providerId of ProviderRegistry.getRegisteredProviderIds()) {
+        const historyService = ProviderRegistry.getConversationHistoryService(providerId) as any;
+        if (historyService && typeof historyService.setVaultAdapter === 'function') {
+          historyService.setVaultAdapter(this.app.vault.adapter);
+        }
+      }
+
+      // Idempotent migration: move plaintext API key from settings to SecretStorage
+      try {
+        await migrateApiKeyToSecretStorage(this);
+      } catch {
+        // Non-fatal: migration failure keeps plaintext key in settings
+        console.warn("[Reasonian] API key migration to SecretStorage failed; keeping plaintext key.");
+      }
+    });
+
+    // Inline edit command (needs onload for the editor context, not adapter-dependent)
     this.addCommand({
       id: 'inline-edit',
       name: 'Inline edit',
@@ -146,7 +159,8 @@ export default class ClaudianPlugin extends Plugin {
         const leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE_REASONIAN)[0];
         if (!leaf) return false;
 
-        const view = leaf.view as ClaudianView;
+        if (!(leaf.view instanceof ClaudianView)) return false;
+        const view = leaf.view;
         const tabManager = view.getTabManager();
         if (!tabManager) return false;
 
@@ -169,7 +183,8 @@ export default class ClaudianPlugin extends Plugin {
         const leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE_REASONIAN)[0];
         if (!leaf) return false;
 
-        const view = leaf.view as ClaudianView;
+        if (!(leaf.view instanceof ClaudianView)) return false;
+        const view = leaf.view;
         const tabManager = view.getTabManager();
         if (!tabManager) return false;
 
@@ -455,15 +470,17 @@ export default class ClaudianPlugin extends Plugin {
 
   getView(): ClaudianView | null {
     const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_REASONIAN);
-    if (leaves.length > 0) {
-      return leaves[0].view as ClaudianView;
+    if (leaves.length > 0 && leaves[0].view instanceof ClaudianView) {
+      return leaves[0].view;
     }
     return null;
   }
 
   getAllViews(): ClaudianView[] {
     const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_REASONIAN);
-    return leaves.map(leaf => leaf.view as ClaudianView);
+    return leaves
+      .filter((leaf) => leaf.view instanceof ClaudianView)
+      .map(leaf => leaf.view as ClaudianView);
   }
 
   findConversationAcrossViews(conversationId: string): { view: ClaudianView; tabId: string } | null {

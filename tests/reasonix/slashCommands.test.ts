@@ -9,6 +9,7 @@
 import { ReasonixChatRuntime } from "../../src/providers/reasonix/runtime/ReasonixChatRuntime";
 import { DEFAULT_REASONIX_PROVIDER_SETTINGS } from "../../src/providers/reasonix/settings";
 import type { SlashCommand } from "../../src/core/types";
+import { FileSystemAdapter } from "obsidian";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -23,9 +24,7 @@ function createRuntime(): ReasonixChatRuntime {
 	const mockPlugin = {
 		app: {
 			vault: {
-				adapter: {
-					basePath: "/test/vault",
-				},
+				adapter: new FileSystemAdapter("/test/vault"),
 			},
 		},
 		settings: {
